@@ -1,3 +1,4 @@
+import path from "node:path";
 import { Option, Schema } from "effect";
 import { formatUtcIso, type PlanTier, type WindowType } from "@quotanerf/shared";
 import type { FileCursor } from "../config.ts";
@@ -383,7 +384,9 @@ export async function scanCodexLogs(options: CodexScanOptions): Promise<Provider
   let totalBytes = 0;
 
   for (const filePath of files) {
-    const prev = options.ignoreCursors === true ? undefined : options.cursors.get(filePath);
+    // Archiving keeps the rollout filename (including the session ID) but drops the date folders.
+    const cursorKey = path.join(options.sessionsDir, path.basename(filePath));
+    const prev = options.ignoreCursors === true ? undefined : options.cursors.get(cursorKey);
     const { text, bytesRead, nextOffset, fileSize } = await readAppendedBytes(filePath, prev?.offset ?? 0);
     if (bytesRead === 0) continue;
     totalBytes += bytesRead;
@@ -397,7 +400,7 @@ export async function scanCodexLogs(options: CodexScanOptions): Promise<Provider
     }
 
     if (options.ignoreCursors !== true) {
-      options.cursors.set(filePath, toCodexCursor(filePath, nextOffset, fileSize, fileState));
+      options.cursors.set(cursorKey, toCodexCursor(cursorKey, nextOffset, fileSize, fileState));
     }
   }
 

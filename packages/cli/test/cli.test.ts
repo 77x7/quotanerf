@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -187,6 +187,18 @@ describe("Codex CLI incremental rollout parser", () => {
     expect(bursts[0]?.payload.delta_input_tokens).toBe(50_000);
     expect(bursts[0]?.payload.delta_cached_tokens).toBe(170_000);
     expect(JSON.stringify(bursts)).not.toContain("private-repo");
+
+    const archive = path.join(root, ".codex", "archived_sessions");
+    await mkdir(archive, { recursive: true });
+    await rename(rollout, path.join(archive, path.basename(rollout)));
+    const archived = await scanCodexLogs({
+      sessionsDir: paths.codexSessionsDir,
+      sessionsDirs: paths.codexSessionsDirs,
+      cursors,
+    });
+    expect(archived.filesScanned).toBe(1);
+    expect(archived.bytesRead).toBe(0);
+    expect(archived.turns).toHaveLength(0);
   });
 });
 
@@ -1069,6 +1081,9 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     const protoSample2 = buildGenProto(1797343200, "gemini-4-neon", 8_000, 10_000, 2_000, 500);
     const db2 = new DatabaseSync(dbPath);
     try {
+      // A valid generation past the first 10,000 rows must reach this same scan.
+      db2.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 10000)
+        INSERT INTO gen_metadata (data) SELECT zeroblob(1) FROM n`);
       db2.prepare("INSERT INTO gen_metadata (data) VALUES (?)").run(protoSample2);
     } finally {
       db2.close();

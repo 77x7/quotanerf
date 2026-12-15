@@ -503,10 +503,11 @@ async function scanAgySqliteDatabase(
   turns: Array<TokenTurnEvent>,
 ): Promise<SqliteDbScanResult> {
   assertPathNotCredential(dbPath);
-  // Older Node 22 releases can run the rest of the CLI without node:sqlite.
-  const { DatabaseSync } = await import("node:sqlite");
+  const start = turns.length;
   let db: DatabaseSync | null = null;
   try {
+    // Older Node 22 releases can still scan transcripts without node:sqlite.
+    const { DatabaseSync } = await import("node:sqlite");
     db = new DatabaseSync(dbPath, { readOnly: true });
     const tableRow = db
       .prepare(
@@ -520,8 +521,8 @@ async function scanAgySqliteDatabase(
     // Alias rowid explicitly: SQLite returns the PK column name (e.g. "id") for unaliased rowid
     // whenever the table declares an INTEGER PRIMARY KEY alias.
     const rawRows = db
-      .prepare("SELECT rowid AS row_id, data FROM gen_metadata WHERE rowid > ? ORDER BY rowid ASC LIMIT 10000")
-      .all(prevRowId);
+      .prepare("SELECT rowid AS row_id, data FROM gen_metadata WHERE rowid > ? ORDER BY rowid ASC")
+      .iterate(prevRowId);
 
     let maxRowId = prevRowId;
     let maxTsMs = 0;
@@ -556,6 +557,8 @@ async function scanAgySqliteDatabase(
     }
     return { maxRowId, maxTsMs, bytesRead };
   } catch {
+    // A streaming read can fail after yielding rows. Keep turns and the cursor in sync.
+    turns.length = start;
     return { maxRowId: prevRowId, maxTsMs: 0, bytesRead: 0 };
   } finally {
     db?.close();
