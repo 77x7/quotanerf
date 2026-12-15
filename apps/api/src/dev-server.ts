@@ -23,6 +23,7 @@ async function main(): Promise<void> {
   const secretsLayer = Layer.succeed(ApiSecrets, {
     githubTokenSalt: process.env["GITHUB_TOKEN_SALT"] ?? "quotanerf-local-salt",
     canarySigningSecret: process.env["CANARY_SIGNING_SECRET"] ?? "quotanerf-local-canary-secret",
+    adminApiSecret: process.env["ADMIN_API_SECRET"] ?? "quotanerf-local-admin-secret",
     minGitHubAccountAgeDays: 30,
   });
   const cacheLayer = memoryCacheLayer();

@@ -171,6 +171,19 @@ interface WindowBuildResult {
   readonly anchor: QuotaSnapshotEvent | null;
 }
 
+function shouldResetQuotaAnchor(anchor: QuotaSnapshotEvent, current: QuotaSnapshotEvent): boolean {
+  const tierSwitched =
+    current.detected_plan_tier !== undefined &&
+    anchor.detected_plan_tier !== undefined &&
+    current.detected_plan_tier !== anchor.detected_plan_tier;
+  return (
+    current.resets_at_iso !== anchor.resets_at_iso ||
+    tierSwitched ||
+    current.used_percent < anchor.used_percent ||
+    current.used_percent >= 100
+  );
+}
+
 function buildBurstsForWindow(
   options: BurstBuildOptions,
   windowType: WindowType,
@@ -196,12 +209,7 @@ function buildBurstsForWindow(
     const current = snapshots[i];
     if (current === undefined) continue;
 
-    // Reset crossing, rolling decay (E_i > 0), or saturation (>=100%) breaks the anchor.
-    if (
-      current.resets_at_iso !== anchor.resets_at_iso ||
-      current.used_percent < anchor.used_percent ||
-      current.used_percent >= 100
-    ) {
+    if (shouldResetQuotaAnchor(anchor, current)) {
       anchor = current;
       continue;
     }

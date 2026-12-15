@@ -47,6 +47,7 @@ export default Cloudflare.Worker(
     const githubClientId = yield* optionalRedacted("GITHUB_CLIENT_ID", "");
     const githubTokenSalt = yield* Config.Redacted("GITHUB_TOKEN_SALT");
     const canarySigningSecret = yield* Config.Redacted("CANARY_SIGNING_SECRET");
+    const adminApiSecret = yield* optionalRedacted("ADMIN_API_SECRET", "");
     const alertWebhookUrl = yield* optionalRedacted("ALERT_WEBHOOK_URL", "");
 
     const resolvedSalt = Redacted.value(githubTokenSalt).trim();
@@ -58,9 +59,11 @@ export default Cloudflare.Worker(
     }
 
     // Build the immutable Layer descriptor once; each Effect.provide binds it to that invocation's RuntimeContext.
+    const resolvedAdminSecret = Redacted.value(adminApiSecret).trim();
     const secretsLayer = Layer.succeed(ApiSecrets, {
       githubTokenSalt: resolvedSalt,
       canarySigningSecret: resolvedCanarySecret,
+      adminApiSecret: resolvedAdminSecret.length > 0 ? resolvedAdminSecret : undefined,
       minGitHubAccountAgeDays: 30,
     });
     const burstLayer = d1BurstStoreLayer(db);

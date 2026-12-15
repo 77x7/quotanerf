@@ -107,20 +107,20 @@ function checkExistingIntervals(
 ): BurstClassification {
   let sameWindowPct = incoming.delta_pct;
   for (const prev of existingForContributor) {
-    if (prev.machine_id !== incoming.machine_id) {
+    // Two machines sharing the same subscription share window_resets_at_bucket;
+    // distinct accounts on separate machines have distinct reset buckets and do not bleed.
+    const sameResetBucket = prev.window_resets_at_bucket === incoming.window_resets_at_bucket;
+    if (prev.machine_id !== incoming.machine_id && sameResetBucket) {
       const prevStart = Date.parse(prev.start_ts);
       const prevEnd = Date.parse(prev.end_ts);
       if (!Number.isNaN(prevStart) && !Number.isNaN(prevEnd) && startMs < prevEnd && prevStart < endMs) {
         return {
           status: "overlap_excluded",
-          reason: "overlaps another machine interval for same contributor",
+          reason: "overlaps another machine interval on the same account window",
         };
       }
     }
-    if (
-      prev.status === "accepted" &&
-      prev.window_resets_at_bucket === incoming.window_resets_at_bucket
-    ) {
+    if (prev.status === "accepted" && sameResetBucket) {
       sameWindowPct += prev.delta_pct;
     }
   }

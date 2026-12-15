@@ -9,6 +9,7 @@ import type {
   SnapshotMetadata,
   StoredBurst,
   TimeseriesPoint,
+  TrustTier,
   WindowType,
 } from "@quotanerf/shared";
 
@@ -32,6 +33,7 @@ export interface ContributorRecord {
   readonly contributor_hash: string;
   readonly token_hash: string;
   readonly account_age_days: number;
+  readonly trust_tier?: TrustTier | undefined;
   readonly created_at: string;
 }
 
@@ -56,6 +58,16 @@ export interface BurstStoreInterface {
   readonly findContributorByTokenHash: (
     tokenHash: string,
   ) => Effect.Effect<ContributorRecord | null, StorageError>;
+  readonly createTrustInvite: (params: {
+    readonly codeHash: string;
+    readonly createdAt: string;
+    readonly expiresAt: string;
+  }) => Effect.Effect<void, StorageError>;
+  readonly redeemTrustInvite: (params: {
+    readonly codeHash: string;
+    readonly contributorHash: string;
+    readonly redeemedAt: string;
+  }) => Effect.Effect<"redeemed" | "already_trusted" | "invalid_or_used", StorageError>;
   readonly hasAcceptedVoteInHour: (params: {
     readonly contributorHash: string;
     readonly provider: Provider;
@@ -134,6 +146,7 @@ export class AlertWebhook extends Context.Service<AlertWebhook, AlertWebhookInte
 export interface ApiSecretsConfig {
   readonly githubTokenSalt: string;
   readonly canarySigningSecret: string;
+  readonly adminApiSecret?: string | undefined;
   readonly minGitHubAccountAgeDays: number;
 }
 

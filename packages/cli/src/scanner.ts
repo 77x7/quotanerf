@@ -60,11 +60,15 @@ export async function detectInstalledClis(
   const candidates: ReadonlyArray<{
     readonly provider: Provider;
     readonly binary: string;
-    readonly logDir?: string | undefined;
+    readonly logDirs: ReadonlyArray<string>;
   }> = [
-    { provider: "codex", binary: "codex", logDir: paths?.codexSessionsDir },
-    { provider: "claude", binary: "claude", logDir: paths?.claudeProjectsDir },
-    { provider: "antigravity", binary: "agy", logDir: paths?.antigravityBrainDir },
+    { provider: "codex", binary: "codex", logDirs: paths?.codexSessionsDirs ?? [] },
+    { provider: "claude", binary: "claude", logDirs: paths?.claudeProjectsDirs ?? [] },
+    {
+      provider: "antigravity",
+      binary: "agy",
+      logDirs: [...(paths?.antigravityDbDirs ?? []), ...(paths?.antigravityBrainDirs ?? [])],
+    },
   ];
 
   return Promise.all(
@@ -79,7 +83,8 @@ export async function detectInstalledClis(
           version: firstLine.length > 0 ? firstLine : null,
         };
       } catch {
-        const logsFound = item.logDir !== undefined ? await dirExists(item.logDir) : false;
+        const checks = await Promise.all(item.logDirs.map((dir) => dirExists(dir)));
+        const logsFound = checks.some(Boolean);
         return {
           provider: item.provider,
           binary: item.binary,
@@ -106,6 +111,7 @@ export async function scanSingleProvider(
   if (options.provider === "codex") {
     return scanCodexLogs({
       sessionsDir: options.paths.codexSessionsDir,
+      sessionsDirs: options.paths.codexSessionsDirs,
       cursors: options.cursors,
       ignoreCursors: options.ignoreCursors,
     });
@@ -113,6 +119,7 @@ export async function scanSingleProvider(
   if (options.provider === "claude") {
     return scanClaudeLogs({
       projectsDir: options.paths.claudeProjectsDir,
+      projectsDirs: options.paths.claudeProjectsDirs,
       quotaFilePath: options.paths.claudeQuotaFile,
       cursors: options.cursors,
       watermarks: options.watermarks,
@@ -124,6 +131,8 @@ export async function scanSingleProvider(
   }
   return scanAntigravityLogs({
     brainDir: options.paths.antigravityBrainDir,
+    brainDirs: options.paths.antigravityBrainDirs,
+    dbDirs: options.paths.antigravityDbDirs,
     settingsFilePath: options.paths.antigravitySettingsFile,
     quotaFilePath: options.paths.antigravityQuotaFile,
     cursors: options.cursors,

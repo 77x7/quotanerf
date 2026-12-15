@@ -21,10 +21,18 @@ quotanerf stats
 quotanerf --dry-run
 ```
 
-To contribute anonymized bursts after auditing `--dry-run`:
+To set up local tracking and opt in to anonymized sharing in one command (optionally with a one-time trusted-contributor invite code):
+
+```bash
+npx quotanerf init --share
+npx quotanerf init --share --invite qn_inv_...
+```
+
+Or enable/manage sharing later after auditing `--dry-run`:
 
 ```bash
 quotanerf share enable
+quotanerf share redeem qn_inv_...
 quotanerf log
 quotanerf share disable
 quotanerf uninstall

@@ -1,18 +1,26 @@
-import { Effect } from "effect";
+import { Effect, Option, Schema } from "effect";
 import {
+  bytesToHex,
   canonicalCanaryMessage,
   classifyIncomingBurst,
   decodeStrictBatchJson,
   decodeStrictCanaryJson,
   floorToUtcHourIso,
   formatUtcIso,
+  InviteCreateRequest,
+  InviteRedeemRequest,
   isPlanTierForProvider,
   sha256Hex,
+  timingSafeEqualHex,
   verifyCanarySignature,
+  type ContributorProfileResponse,
   type ExistingBurstInterval,
   type IngestBurstOutcome,
+  type InviteCreateResponse,
+  type InviteRedeemResponse,
   type StoredBurst,
   type TelemetryPayload,
+  type TrustTier,
 } from "@quotanerf/shared";
 import { ApiSecrets, AuthError, BurstStore } from "./storage.ts";
 
@@ -28,6 +36,7 @@ function toStoredBurst(
   id: string,
   contributorHash: string,
   isCanary: boolean,
+  trustTier: TrustTier,
   status: StoredBurst["status"],
   receivedAt: string,
   canonicalBucketUtc: string,
@@ -38,6 +47,7 @@ function toStoredBurst(
     id,
     contributor_hash: contributorHash,
     is_canary: isCanary,
+    trust_tier: trustTier,
     status,
     received_at: receivedAt,
     schema_version: payload.schema_version,
@@ -71,20 +81,8 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
   rawBearerToken: string | null,
   rawBodyText: string,
 ) {
-  if (rawBearerToken === null || rawBearerToken.trim().length === 0) {
-    return yield* Effect.fail(
-      new AuthError({ code: "unauthorized", message: "Missing contributor Bearer token." }),
-    );
-  }
-
   const store = yield* BurstStore;
-  const tokenHash = yield* Effect.promise(() => sha256Hex(rawBearerToken.trim()));
-  const contributor = yield* store.findContributorByTokenHash(tokenHash);
-  if (contributor === null) {
-    return yield* Effect.fail(
-      new AuthError({ code: "unauthorized", message: "Invalid contributor token." }),
-    );
-  }
+  const contributor = yield* requireContributor(rawBearerToken);
 
   const batch = yield* decodeStrictBatchJson(rawBodyText);
   const receivedAt = formatUtcIso();
@@ -139,6 +137,7 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
       makeBurstId("b"),
       contributor.contributor_hash,
       false,
+      contributor.trust_tier ?? "community",
       finalStatus,
       receivedAt,
       canonicalBucketUtc,
@@ -234,6 +233,7 @@ export const ingestCanarySubmission = Effect.fn("Ingestion.ingestCanarySubmissio
     makeBurstId("c"),
     canaryHash,
     true,
+    "trusted",
     classified.status,
     receivedAt,
     canonicalBucketUtc,
@@ -260,5 +260,146 @@ export const ingestCanarySubmission = Effect.fn("Ingestion.ingestCanarySubmissio
         ? { index: 0, status: classified.status, reason: classified.reason }
         : { index: 0, status: classified.status },
     ],
+  };
+});
+
+const InviteCreateReqJson = Schema.fromJsonString(InviteCreateRequest);
+const InviteRedeemReqJson = Schema.fromJsonString(InviteRedeemRequest);
+const DEFAULT_INVITE_TTL_HOURS = 168;
+
+function generateInviteCode(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return `qn_inv_${bytesToHex(bytes)}`;
+}
+
+const requireContributor = Effect.fn("Ingestion.requireContributor")(function* (
+  rawBearerToken: string | null,
+) {
+  if (rawBearerToken === null || rawBearerToken.trim().length === 0) {
+    return yield* Effect.fail(
+      new AuthError({ code: "unauthorized", message: "Missing contributor Bearer token." }),
+    );
+  }
+  const store = yield* BurstStore;
+  const tokenHash = yield* Effect.promise(() => sha256Hex(rawBearerToken.trim()));
+  const contributor = yield* store.findContributorByTokenHash(tokenHash);
+  if (contributor === null) {
+    return yield* Effect.fail(
+      new AuthError({ code: "unauthorized", message: "Invalid contributor token." }),
+    );
+  }
+  return contributor;
+});
+
+/**
+ * Return the authenticated contributor's anonymous trust tier (no PII).
+ */
+export const getContributorProfile = Effect.fn("Ingestion.getContributorProfile")(function* (
+  rawBearerToken: string | null,
+): Effect.fn.Return<ContributorProfileResponse, AuthError | import("./storage.ts").StorageError, BurstStore> {
+  const contributor = yield* requireContributor(rawBearerToken);
+  return { trust_tier: contributor.trust_tier ?? "community" };
+});
+
+/**
+ * Mint one single-use anonymous invite code that promotes a contributor to `trusted`.
+ * Authenticated via ADMIN_API_SECRET using constant-time digest comparison.
+ */
+export const mintTrustInvite = Effect.fn("Ingestion.mintTrustInvite")(function* (
+  rawAdminToken: string | null,
+  rawBodyText: string,
+  nowMs?: number,
+): Effect.fn.Return<InviteCreateResponse, AuthError | import("./storage.ts").StorageError, BurstStore | ApiSecrets> {
+  const secrets = yield* ApiSecrets;
+  const configured = secrets.adminApiSecret?.trim() ?? "";
+  if (configured.length < 8) {
+    return yield* Effect.fail(
+      new AuthError({
+        code: "not_configured",
+        message: "ADMIN_API_SECRET is not configured on this server.",
+      }),
+    );
+  }
+  if (rawAdminToken === null || rawAdminToken.trim().length === 0) {
+    return yield* Effect.fail(
+      new AuthError({ code: "unauthorized", message: "Missing Bearer admin secret." }),
+    );
+  }
+
+  const [expectedDigest, providedDigest] = yield* Effect.promise(() =>
+    Promise.all([sha256Hex(configured), sha256Hex(rawAdminToken.trim())]),
+  );
+  if (!timingSafeEqualHex(expectedDigest, providedDigest)) {
+    return yield* Effect.fail(
+      new AuthError({ code: "forbidden", message: "Invalid admin secret." }),
+    );
+  }
+
+  const trimmedBody = rawBodyText.trim();
+  let ttlHours = DEFAULT_INVITE_TTL_HOURS;
+  if (trimmedBody.length > 0) {
+    const parsed = Schema.decodeUnknownOption(InviteCreateReqJson)(trimmedBody);
+    if (Option.isSome(parsed) && parsed.value.expires_in_hours !== undefined) {
+      ttlHours = parsed.value.expires_in_hours;
+    }
+  }
+
+  const currentMs = nowMs ?? Date.now();
+  const createdAt = formatUtcIso(new Date(currentMs));
+  const expiresAt = formatUtcIso(new Date(currentMs + ttlHours * 60 * 60 * 1000));
+  const inviteCode = generateInviteCode();
+  const codeHash = yield* Effect.promise(() =>
+    sha256Hex(`${secrets.githubTokenSalt}:invite:${inviteCode}`),
+  );
+
+  const store = yield* BurstStore;
+  yield* store.createTrustInvite({ codeHash, createdAt, expiresAt });
+  return { invite_code: inviteCode, expires_at: expiresAt };
+});
+
+/**
+ * Redeem a one-time invite code to promote an existing anonymous contributor to `trusted`.
+ * Burns the invite code atomically so a code can only ever promote one contributor.
+ */
+export const redeemTrustInviteCode = Effect.fn("Ingestion.redeemTrustInviteCode")(function* (
+  rawBearerToken: string | null,
+  rawBodyText: string,
+  nowMs?: number,
+): Effect.fn.Return<InviteRedeemResponse, AuthError | import("./storage.ts").StorageError, BurstStore | ApiSecrets> {
+  const contributor = yield* requireContributor(rawBearerToken);
+  const decoded = Schema.decodeUnknownOption(InviteRedeemReqJson)(rawBodyText);
+  if (Option.isNone(decoded)) {
+    return yield* Effect.fail(
+      new AuthError({
+        code: "forbidden",
+        message: "Malformed invite_code (expected qn_inv_<48hex>).",
+      }),
+    );
+  }
+
+  const secrets = yield* ApiSecrets;
+  const store = yield* BurstStore;
+  const codeHash = yield* Effect.promise(() =>
+    sha256Hex(`${secrets.githubTokenSalt}:invite:${decoded.value.invite_code}`),
+  );
+  const redeemedAt = formatUtcIso(new Date(nowMs ?? Date.now()));
+  const outcome = yield* store.redeemTrustInvite({
+    codeHash,
+    contributorHash: contributor.contributor_hash,
+    redeemedAt,
+  });
+
+  if (outcome === "invalid_or_used") {
+    return yield* Effect.fail(
+      new AuthError({
+        code: "forbidden",
+        message: "Invite code is invalid, expired, or already redeemed.",
+      }),
+    );
+  }
+  return {
+    status: outcome === "already_trusted" ? "already_trusted" : "trusted",
+    trust_tier: "trusted",
   };
 });

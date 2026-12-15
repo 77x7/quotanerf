@@ -238,6 +238,27 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     );
     expect(overlap.status).toBe("overlap_excluded");
 
+    // Different account on another machine (distinct window_resets_at_bucket) MUST NOT be excluded as overlap!
+    const distinctAccountOverlap = classifyIncomingBurst(
+      makePayload({
+        machine_id: "bbbbbbbb-e5f6-4789-abcd-ef0123456789",
+        window_resets_at_bucket: "2026-12-15T17:00:00Z",
+        start_ts: "2026-12-15T14:15:00Z",
+        end_ts: "2026-12-15T14:35:00Z",
+      }),
+      [
+        {
+          machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+          window_resets_at_bucket: "2026-12-15T19:00:00Z",
+          start_ts: "2026-12-15T14:05:00Z",
+          end_ts: "2026-12-15T14:25:00Z",
+          delta_pct: 6.5,
+          status: "accepted",
+        },
+      ],
+    );
+    expect(distinctAccountOverlap.status).toBe("accepted");
+
     // Sequential work inside the SAME UTC hour on another machine MUST be accepted!
     const sequential = classifyIncomingBurst(
       makePayload({

@@ -7,6 +7,7 @@ import {
   ReasoningEffort,
   SnapshotMetadata,
   StoredBurst,
+  TrustTier,
   WindowType,
 } from "@quotanerf/shared";
 import {
@@ -55,7 +56,12 @@ const ContributorRowSchema = Schema.Struct({
   contributor_hash: Schema.String,
   token_hash: Schema.String,
   account_age_days: Schema.Int,
+  trust_tier: TrustTier,
   created_at: Schema.String,
+});
+
+const ContributorTierRowSchema = Schema.Struct({
+  trust_tier: TrustTier,
 });
 
 const ExistingIntervalRowSchema = Schema.Struct({
@@ -72,6 +78,7 @@ const RawBurstRowSchema = Schema.Struct({
   contributor_hash: Schema.String,
   machine_id: Schema.String,
   is_canary: Schema.Int,
+  trust_tier: TrustTier,
   status: BurstStatus,
   schema_version: Schema.Literal(1),
   provider: Provider,
@@ -138,7 +145,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
 
     findContributorByTokenHash: (tokenHash: string) =>
       sql.first(
-        `SELECT c.contributor_hash, t.token_hash, c.account_age_days, c.created_at
+        `SELECT c.contributor_hash, t.token_hash, c.account_age_days, c.trust_tier, c.created_at
          FROM contributor_tokens t
          JOIN contributors c ON c.contributor_hash = t.contributor_hash
          WHERE t.token_hash = ?
@@ -146,6 +153,42 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
         [tokenHash],
         ContributorRowSchema,
       ),
+
+    createTrustInvite: (params) =>
+      sql
+        .run(
+          `INSERT INTO trust_invites (code_hash, created_at, expires_at)
+           VALUES (?, ?, ?)`,
+          [params.codeHash, params.createdAt, params.expiresAt],
+        )
+        .pipe(Effect.asVoid),
+
+    redeemTrustInvite: (params) =>
+      Effect.gen(function* () {
+        const current = yield* sql.first(
+          "SELECT trust_tier FROM contributors WHERE contributor_hash = ? LIMIT 1",
+          [params.contributorHash],
+          ContributorTierRowSchema,
+        );
+        if (current?.trust_tier === "trusted") {
+          return "already_trusted" as const;
+        }
+        // Atomic single-use burn: fails cleanly if expired or already redeemed concurrently.
+        const updated = yield* sql.run(
+          `UPDATE trust_invites
+           SET redeemed_at = ?, redeemed_by_hash = ?
+           WHERE code_hash = ? AND redeemed_at IS NULL AND expires_at > ?`,
+          [params.redeemedAt, params.contributorHash, params.codeHash, params.redeemedAt],
+        );
+        if (updated === 0) {
+          return "invalid_or_used" as const;
+        }
+        yield* sql.run(
+          "UPDATE contributors SET trust_tier = 'trusted' WHERE contributor_hash = ?",
+          [params.contributorHash],
+        );
+        return "redeemed" as const;
+      }),
 
     hasAcceptedVoteInHour: (params) =>
       sql.exists(
@@ -183,17 +226,18 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
     insertBurst: (burst: StoredBurst, options?: { readonly canaryNonce?: string }) =>
       Effect.gen(function* () {
         const insertSql = `INSERT OR IGNORE INTO raw_bursts (
-           id, contributor_hash, machine_id, is_canary, canary_nonce, status, schema_version,
+           id, contributor_hash, machine_id, is_canary, trust_tier, canary_nonce, status, schema_version,
            provider, plan_tier, model, reasoning_effort, cli_version, window_type,
            window_resets_at_bucket, bucket_utc, start_ts, end_ts,
            delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
            delta_output_tokens, delta_reasoning_tokens, turns, received_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
         const makeBinds = (status: StoredBurst["status"], nonce: string | null): ReadonlyArray<SqlPrimitive> => [
           burst.id,
           burst.contributor_hash,
           burst.machine_id,
           burst.is_canary ? 1 : 0,
+          burst.trust_tier ?? "community",
           nonce,
           status,
           burst.schema_version,

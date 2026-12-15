@@ -15,7 +15,13 @@ import {
   getHeatmap,
   getTimeseries,
 } from "./services/aggregator.ts";
-import { ingestCanarySubmission, ingestCommunityBatch } from "./services/ingestion.ts";
+import {
+  getContributorProfile,
+  ingestCanarySubmission,
+  ingestCommunityBatch,
+  mintTrustInvite,
+  redeemTrustInviteCode,
+} from "./services/ingestion.ts";
 import {
   AlertWebhook,
   ApiSecrets,
@@ -111,9 +117,11 @@ function catchIngestErrors(
   effect: Effect.Effect<Response, AuthError | TelemetryValidationError | StorageError, ApiServices>,
 ): Effect.Effect<Response, never, ApiServices> {
   return effect.pipe(
-    Effect.catchTag("QuotaNerf.AuthError", (err) =>
-      Effect.succeed(errorResponse(err.code === "unauthorized" ? 401 : 403, err.code, err.message)),
-    ),
+    Effect.catchTag("QuotaNerf.AuthError", (err) => {
+      const status =
+        err.code === "unauthorized" ? 401 : err.code === "not_configured" ? 503 : 403;
+      return Effect.succeed(errorResponse(status, err.code, err.message));
+    }),
     Effect.catchTag("TelemetryValidationError", (err) =>
       Effect.succeed(errorResponse(400, "allowlist_rejected", err.message)),
     ),
@@ -208,7 +216,14 @@ function dispatchGetRoute(url: URL): Effect.Effect<Response, StorageError, ApiSe
   return Effect.succeed(errorResponse(404, "not_found", `No route for GET ${pathname}`));
 }
 
-function handleGetRoutes(url: URL): Effect.Effect<Response, never, ApiServices> {
+function handleGetRoutes(request: Request, url: URL): Effect.Effect<Response, never, ApiServices> {
+  if (url.pathname === "/api/v1/auth/me") {
+    return catchIngestErrors(
+      getContributorProfile(extractBearerToken(request)).pipe(
+        Effect.map((profile) => jsonResponse(profile, 200)),
+      ),
+    );
+  }
   return dispatchGetRoute(url).pipe(
     Effect.catch((err) => Effect.succeed(errorResponse(500, "storage_error", err.message))),
   );
@@ -267,6 +282,32 @@ function handlePostRoutes(
     );
   }
 
+  if (pathname === "/api/v1/admin/invites") {
+    if (!authLimiter.allow(rateKey)) {
+      return Effect.succeed(errorResponse(429, "rate_limited", "Too many admin requests."));
+    }
+    return catchIngestErrors(
+      Effect.gen(function* () {
+        const bodyText = yield* Effect.promise(() => request.text());
+        const res = yield* mintTrustInvite(extractBearerToken(request), bodyText);
+        return jsonResponse(res, 200);
+      }),
+    );
+  }
+
+  if (pathname === "/api/v1/auth/invite/redeem") {
+    if (!authLimiter.allow(rateKey)) {
+      return Effect.succeed(errorResponse(429, "rate_limited", "Too many invite requests."));
+    }
+    return catchIngestErrors(
+      Effect.gen(function* () {
+        const bodyText = yield* Effect.promise(() => request.text());
+        const res = yield* redeemTrustInviteCode(extractBearerToken(request), bodyText);
+        return jsonResponse(res, 200);
+      }),
+    );
+  }
+
   if (pathname === "/api/v1/canary/ingest") {
     if (!writeLimiter.allow(rateKey)) {
       return Effect.succeed(errorResponse(429, "rate_limited", "Rate limit exceeded."));
@@ -298,7 +339,7 @@ export function handleApiRequest(
 
   const url = new URL(request.url);
   if (request.method === "GET") {
-    return handleGetRoutes(url);
+    return handleGetRoutes(request, url);
   }
   if (request.method === "POST") {
     return handlePostRoutes(

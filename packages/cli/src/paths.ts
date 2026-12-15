@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -28,11 +28,16 @@ export interface CliPaths {
   readonly claudeQuotaFile: string;
   readonly antigravityQuotaFile: string;
   readonly codexSessionsDir: string;
+  readonly codexSessionsDirs: ReadonlyArray<string>;
   readonly claudeConfigDir: string;
   readonly claudeProjectsDir: string;
+  readonly claudeProjectsDirs: ReadonlyArray<string>;
   readonly claudeSettingsFile: string;
+  readonly geminiHomeDir: string;
   readonly antigravityHomeDir: string;
   readonly antigravityBrainDir: string;
+  readonly antigravityBrainDirs: ReadonlyArray<string>;
+  readonly antigravityDbDirs: ReadonlyArray<string>;
   readonly antigravitySettingsFile: string;
 }
 
@@ -42,6 +47,7 @@ export interface PathOverrides {
   readonly dataDir?: string;
   readonly codexHome?: string;
   readonly claudeConfigDir?: string;
+  readonly geminiHome?: string;
   readonly antigravityHome?: string;
 }
 
@@ -49,6 +55,54 @@ function firstDefined(a: string | undefined, b: string | undefined, fallback: st
   if (a !== undefined && a.length > 0) return a;
   if (b !== undefined && b.length > 0) return b;
   return fallback;
+}
+
+function dedupePaths(candidates: ReadonlyArray<string>): ReadonlyArray<string> {
+  const seen = new Set<string>();
+  const out: Array<string> = [];
+  for (const dir of candidates) {
+    const normalized = path.resolve(dir);
+    let canonical = normalized;
+    try {
+      canonical = realpathSync(normalized);
+    } catch {
+      // Directory may not exist yet; keep lexical resolution.
+    }
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    out.push(normalized);
+  }
+  return out;
+}
+
+/**
+ * Auto-discover claude-swap multi-account project folders without reading credentials
+ * or private swap metadata (matches CodexBar's ClaudeConfigPaths slot layout).
+ */
+function discoverClaudeSwapProjectDirs(homeDir: string, xdgData: string): ReadonlyArray<string> {
+  const roots = [
+    path.join(homeDir, ".claude-swap-backup", "sessions"),
+    path.join(xdgData, "claude-swap", "sessions"),
+  ];
+  const found: Array<string> = [];
+  for (const root of roots) {
+    let entries: Array<string>;
+    try {
+      entries = readdirSync(root).sort();
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.startsWith(".") || !/^[1-9]\d*-/.test(entry)) continue;
+      const proj = path.join(root, entry, "projects");
+      try {
+        if (statSync(proj).isDirectory()) found.push(proj);
+      } catch {
+        // Ignore slot without projects directory.
+      }
+    }
+  }
+  return found;
 }
 
 export function resolveCliPaths(overrides?: PathOverrides): CliPaths {
@@ -67,16 +121,48 @@ export function resolveCliPaths(overrides?: PathOverrides): CliPaths {
     path.join(xdgData, "quotanerf"),
   );
   const codexHome = firstDefined(overrides?.codexHome, process.env["CODEX_HOME"], path.join(homeDir, ".codex"));
-  const claudeConfigDir = firstDefined(
-    overrides?.claudeConfigDir,
-    process.env["CLAUDE_CONFIG_DIR"],
-    path.join(homeDir, ".claude"),
+  const explicitClaudeDir =
+    overrides?.claudeConfigDir ??
+    (process.env["CLAUDE_CONFIG_DIR"] !== undefined && process.env["CLAUDE_CONFIG_DIR"].trim().length > 0
+      ? process.env["CLAUDE_CONFIG_DIR"].trim()
+      : undefined);
+  const claudeConfigDir = explicitClaudeDir ?? path.join(homeDir, ".claude");
+  const claudeProjectsDir = path.join(claudeConfigDir, "projects");
+
+  const claudeProjectsDirs =
+    explicitClaudeDir !== undefined
+      ? dedupePaths([claudeProjectsDir])
+      : dedupePaths([
+          path.join(homeDir, ".config", "claude", "projects"),
+          claudeProjectsDir,
+          ...discoverClaudeSwapProjectDirs(homeDir, xdgData),
+        ]);
+
+  const geminiHomeDir = firstDefined(
+    overrides?.geminiHome,
+    process.env["GEMINI_CLI_HOME"],
+    path.join(homeDir, ".gemini"),
   );
   const antigravityHomeDir = firstDefined(
     overrides?.antigravityHome,
     process.env["AGY_HOME"],
-    path.join(homeDir, ".gemini", "antigravity-cli"),
+    path.join(geminiHomeDir, "antigravity-cli"),
   );
+  const antigravityBrainDir = path.join(antigravityHomeDir, "brain");
+  const antigravityBrainDirs = dedupePaths([
+    antigravityBrainDir,
+    path.join(geminiHomeDir, "antigravity", "brain"),
+  ]);
+  const antigravityDbDirs = dedupePaths([
+    path.join(geminiHomeDir, "antigravity-cli", "conversations"),
+    path.join(geminiHomeDir, "antigravity", "conversations"),
+    path.join(geminiHomeDir, "antigravity-acp", "conversations"),
+  ]);
+  const codexSessionsDir = path.join(codexHome, "sessions");
+  const codexSessionsDirs = dedupePaths([
+    codexSessionsDir,
+    path.join(codexHome, "archived_sessions"),
+  ]);
 
   return {
     homeDir,
@@ -88,12 +174,17 @@ export function resolveCliPaths(overrides?: PathOverrides): CliPaths {
     sentLogFile: path.join(dataDir, "sent-log.jsonl"),
     claudeQuotaFile: path.join(dataDir, "quota-claude.jsonl"),
     antigravityQuotaFile: path.join(dataDir, "quota-antigravity.jsonl"),
-    codexSessionsDir: path.join(codexHome, "sessions"),
+    codexSessionsDir,
+    codexSessionsDirs,
     claudeConfigDir,
-    claudeProjectsDir: path.join(claudeConfigDir, "projects"),
+    claudeProjectsDir,
+    claudeProjectsDirs,
     claudeSettingsFile: path.join(claudeConfigDir, "settings.json"),
+    geminiHomeDir,
     antigravityHomeDir,
-    antigravityBrainDir: path.join(antigravityHomeDir, "brain"),
+    antigravityBrainDir,
+    antigravityBrainDirs,
+    antigravityDbDirs,
     antigravitySettingsFile: path.join(antigravityHomeDir, "settings.json"),
   };
 }
