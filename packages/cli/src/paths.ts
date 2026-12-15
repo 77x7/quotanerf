@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -126,15 +126,20 @@ export function resolveCliPaths(overrides?: PathOverrides): CliPaths {
     (process.env["CLAUDE_CONFIG_DIR"] !== undefined && process.env["CLAUDE_CONFIG_DIR"].trim().length > 0
       ? process.env["CLAUDE_CONFIG_DIR"].trim()
       : undefined);
-  const claudeConfigDir = explicitClaudeDir ?? path.join(homeDir, ".claude");
+  const classicClaude = path.join(homeDir, ".claude");
+  const xdgClaude = path.join(xdgConfig, "claude");
+  const claudeConfigDir = explicitClaudeDir ??
+    (existsSync(path.join(xdgClaude, "projects")) && !existsSync(path.join(classicClaude, "projects"))
+      ? xdgClaude
+      : classicClaude);
   const claudeProjectsDir = path.join(claudeConfigDir, "projects");
 
   const claudeProjectsDirs =
     explicitClaudeDir !== undefined
       ? dedupePaths([claudeProjectsDir])
       : dedupePaths([
-          path.join(homeDir, ".config", "claude", "projects"),
-          claudeProjectsDir,
+          path.join(xdgClaude, "projects"),
+          path.join(classicClaude, "projects"),
           ...discoverClaudeSwapProjectDirs(homeDir, xdgData),
         ]);
 
@@ -154,7 +159,7 @@ export function resolveCliPaths(overrides?: PathOverrides): CliPaths {
     path.join(geminiHomeDir, "antigravity", "brain"),
   ]);
   const antigravityDbDirs = dedupePaths([
-    path.join(geminiHomeDir, "antigravity-cli", "conversations"),
+    path.join(antigravityHomeDir, "conversations"),
     path.join(geminiHomeDir, "antigravity", "conversations"),
     path.join(geminiHomeDir, "antigravity-acp", "conversations"),
   ]);

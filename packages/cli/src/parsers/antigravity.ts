@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { Option, Schema } from "effect";
 import { formatUtcIso, type WindowType } from "@quotanerf/shared";
@@ -169,8 +169,7 @@ export function parseAgyUsageOutput(
   const tsMs = Date.parse(observedAtIso);
   if (Number.isNaN(tsMs)) return [];
 
-  const snapshots: Array<QuotaSnapshotEvent> = [];
-  const seenWindow = new Set<WindowType>();
+  const snapshots = new Map<WindowType, QuotaSnapshotEvent>();
 
   for (const group of groups) {
     for (const bucket of group.buckets ?? []) {
@@ -181,7 +180,7 @@ export function parseAgyUsageOutput(
       const isPrimaryGemini = bucketId.toLowerCase().startsWith("gemini-");
       const windowType = mapAgyBucketWindow(bucketId);
       if (windowType === null) continue;
-      if (!isPrimaryGemini && seenWindow.has(windowType)) continue;
+      if (!isPrimaryGemini && snapshots.has(windowType)) continue;
 
       const fraction = resolveBucketFraction(bucket);
       const resetText = bucket.reset_time ?? bucket.resetTime;
@@ -190,7 +189,7 @@ export function parseAgyUsageOutput(
       if (Number.isNaN(resetMs) || resetMs <= 0) continue;
 
       const usedPercent = Math.min(100, Math.max(0, Number(((1 - fraction) * 100).toFixed(4))));
-      snapshots.push({
+      snapshots.set(windowType, {
         provider: "antigravity",
         timestamp_ms: tsMs,
         timestamp_iso: observedAtIso,
@@ -199,10 +198,9 @@ export function parseAgyUsageOutput(
         resets_at_iso: formatUtcIso(new Date(resetMs)),
         cli_version: normalizeCliVersion(cliVersion),
       });
-      if (isPrimaryGemini) seenWindow.add(windowType);
     }
   }
-  return snapshots;
+  return [...snapshots.values()];
 }
 
 async function appendAgyQuotaSnapshots(
@@ -243,21 +241,20 @@ export async function recordAntigravityStatusLineSnapshot(
   const observedIso = formatUtcIso(observedDate);
   const tsMs = observedDate.getTime();
 
-  const snapshots: Array<QuotaSnapshotEvent> = [];
-  const seenWindow = new Set<WindowType>();
+  const snapshots = new Map<WindowType, QuotaSnapshotEvent>();
   const entries = Object.entries(snap.quota).sort(([a], [b]) => a.localeCompare(b));
 
   for (const [bucketId, bucket] of entries) {
     const windowType = mapAgyBucketWindow(bucketId);
     if (windowType === null) continue;
     const isPrimaryGemini = bucketId.toLowerCase().startsWith("gemini-");
-    if (!isPrimaryGemini && seenWindow.has(windowType)) continue;
+    if (!isPrimaryGemini && snapshots.has(windowType)) continue;
     if (bucket.fraction === null || bucket.fraction === undefined) continue;
     if (bucket.reset === null || bucket.reset === undefined) continue;
     const resetMs = Date.parse(bucket.reset);
     if (Number.isNaN(resetMs) || resetMs <= 0) continue;
 
-    snapshots.push({
+    snapshots.set(windowType, {
       provider: "antigravity",
       timestamp_ms: tsMs,
       timestamp_iso: observedIso,
@@ -266,11 +263,10 @@ export async function recordAntigravityStatusLineSnapshot(
       resets_at_iso: formatUtcIso(new Date(resetMs)),
       cli_version: "unknown",
     });
-    if (isPrimaryGemini) seenWindow.add(windowType);
   }
 
-  await appendAgyQuotaSnapshots(quotaFilePath, snapshots);
-  return snapshots.length;
+  await appendAgyQuotaSnapshots(quotaFilePath, [...snapshots.values()]);
+  return snapshots.size;
 }
 
 function buildAgyChildEnv(): NodeJS.ProcessEnv {
@@ -495,17 +491,20 @@ export function decodeAgyGenMetadataProto(rootBytes: Uint8Array): ProtoDecodedTu
 
 interface SqliteDbScanResult {
   readonly maxRowId: number;
-  readonly rowsRead: number;
+  readonly maxTsMs: number;
   readonly bytesRead: number;
 }
 
-function scanAgySqliteDatabase(
+async function scanAgySqliteDatabase(
   dbPath: string,
   defaultModel: string,
   prevRowId: number,
+  minTimestampMs: number,
   turns: Array<TokenTurnEvent>,
-): SqliteDbScanResult {
+): Promise<SqliteDbScanResult> {
   assertPathNotCredential(dbPath);
+  // Older Node 22 releases can run the rest of the CLI without node:sqlite.
+  const { DatabaseSync } = await import("node:sqlite");
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
@@ -515,7 +514,7 @@ function scanAgySqliteDatabase(
       )
       .get();
     if (Option.isNone(Schema.decodeUnknownOption(SqliteTableCheckRow)(tableRow))) {
-      return { maxRowId: prevRowId, rowsRead: 0, bytesRead: 0 };
+      return { maxRowId: prevRowId, maxTsMs: 0, bytesRead: 0 };
     }
 
     // Alias rowid explicitly: SQLite returns the PK column name (e.g. "id") for unaliased rowid
@@ -525,7 +524,7 @@ function scanAgySqliteDatabase(
       .all(prevRowId);
 
     let maxRowId = prevRowId;
-    let rowsRead = 0;
+    let maxTsMs = 0;
     let bytesRead = 0;
 
     for (const raw of rawRows) {
@@ -533,12 +532,12 @@ function scanAgySqliteDatabase(
       if (Option.isNone(decoded)) continue;
       const row = decoded.value;
       if (row.row_id > maxRowId) maxRowId = row.row_id;
-      rowsRead += 1;
       bytesRead += row.data.byteLength;
 
       const parsed = decodeAgyGenMetadataProto(row.data);
-      if (parsed === null) continue;
+      if (parsed === null || parsed.timestampMs <= minTimestampMs) continue;
 
+      maxTsMs = Math.max(maxTsMs, parsed.timestampMs);
       // In Antigravity gen_metadata protobufs, output (field 10) and reasoning (field 9) are separate counters.
       turns.push({
         provider: "antigravity",
@@ -555,9 +554,9 @@ function scanAgySqliteDatabase(
         turns: 1,
       });
     }
-    return { maxRowId, rowsRead, bytesRead };
+    return { maxRowId, maxTsMs, bytesRead };
   } catch {
-    return { maxRowId: prevRowId, rowsRead: 0, bytesRead: 0 };
+    return { maxRowId: prevRowId, maxTsMs: 0, bytesRead: 0 };
   } finally {
     db?.close();
   }
@@ -651,7 +650,7 @@ export async function scanAntigravityLogs(
   const turns: Array<TokenTurnEvent> = [];
   const ignore = options.ignoreCursors === true;
 
-  const sqliteSummary = scanAgySqliteFiles(
+  const sqliteSummary = await scanAgySqliteFiles(
     [...new Set(dbLists.flat())].sort(),
     defaultModel,
     options.cursors,
@@ -659,7 +658,8 @@ export async function scanAntigravityLogs(
     turns,
   );
   const brainSummary = await scanAgyBrainFiles(
-    transcriptLists.flat(),
+    // Prefer populated databases only within the same installation and conversation.
+    transcriptLists.flat().filter((file) => !sqliteSummary.brainDirs.has(path.resolve(path.dirname(file), "../.."))),
     defaultModel,
     options.cursors,
     ignore,
@@ -680,27 +680,42 @@ interface SourceScanSummary {
   readonly bytesRead: number;
 }
 
-function scanAgySqliteFiles(
+// Only another source advancing the conversation warrants a timestamp cutoff.
+// Continuing reads rely on byte offsets or row IDs so same-time turns survive.
+function sourceSwitchFloor(file: FileCursor | undefined, directory: FileCursor | undefined): number {
+  const latest = directory?.last_event_ts_ms ?? 0;
+  return latest > (file?.last_event_ts_ms ?? 0) ? latest : 0;
+}
+
+async function scanAgySqliteFiles(
   dbFiles: ReadonlyArray<string>,
   defaultModel: string,
   cursors: Map<string, FileCursor>,
   ignore: boolean,
   turns: Array<TokenTurnEvent>,
-): SourceScanSummary {
+): Promise<SourceScanSummary & { brainDirs: Set<string> }> {
+  const brainDirs = new Set<string>();
   let bytesRead = 0;
   for (const dbPath of dbFiles) {
     const prev = ignore ? undefined : cursors.get(dbPath);
-    const res = scanAgySqliteDatabase(dbPath, defaultModel, prev?.offset ?? 0, turns);
+    const brain = path.resolve(path.dirname(dbPath), "..", "brain", path.basename(dbPath, ".db"));
+    const key = "agy-dir:" + path.join(brain, ".system_generated", "logs");
+    const floor = sourceSwitchFloor(prev, ignore ? undefined : cursors.get(key));
+    const res = await scanAgySqliteDatabase(dbPath, defaultModel, prev?.offset ?? 0, floor, turns);
+    if (res.maxRowId > 0) brainDirs.add(brain);
     bytesRead += res.bytesRead;
     if (!ignore && res.maxRowId > (prev?.offset ?? 0)) {
+      const latest = Math.max(floor, prev?.last_event_ts_ms ?? 0, res.maxTsMs);
+      cursors.set(key, { path: key, offset: 0, inode_size: 0, last_event_ts_ms: latest });
       cursors.set(dbPath, {
+        last_event_ts_ms: latest,
         path: dbPath,
         offset: res.maxRowId,
         inode_size: res.maxRowId,
       });
     }
   }
-  return { filesScanned: dbFiles.length, bytesRead };
+  return { filesScanned: dbFiles.length, bytesRead, brainDirs };
 }
 
 async function scanAgyBrainFiles(
@@ -734,7 +749,7 @@ async function scanAgyBrainFiles(
 
     // When switching from transcript.jsonl to a newly created transcript_full.jsonl in the
     // same folder, prevDir.last_event_ts_ms prevents replaying already-ingested turns.
-    const floorTsMs = prevFile === undefined ? (prevDir?.last_event_ts_ms ?? 0) : 0;
+    const floorTsMs = sourceSwitchFloor(prevFile, prevDir);
     const maxTsMs = parseAgyTranscriptChunk(text, defaultModel, floorTsMs, turns);
 
     if (!ignore) {

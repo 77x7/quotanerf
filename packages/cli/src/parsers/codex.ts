@@ -52,8 +52,8 @@ const CodexPayload = Schema.Struct({
     Schema.Struct({
       settings: Schema.optionalKey(
         Schema.Struct({
-          model: Schema.optionalKey(Schema.String),
-          reasoning_effort: Schema.optionalKey(Schema.String),
+          model: Schema.optionalKey(Schema.NullOr(Schema.String)),
+          reasoning_effort: Schema.optionalKey(Schema.NullOr(Schema.String)),
         }),
       ),
     }),

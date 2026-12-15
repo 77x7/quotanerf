@@ -849,6 +849,10 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     await mkdir(xdgClaudeProj, { recursive: true });
 
     const paths = resolveCliPaths({ homeDir: root });
+    expect(paths.claudeSettingsFile).toBe(path.join(root, ".config", "claude", "settings.json"));
+    const customHome = path.join(root, "custom-agy");
+    expect(resolveCliPaths({ homeDir: root, antigravityHome: customHome }).antigravityDbDirs)
+      .toContain(path.join(customHome, "conversations"));
     expect(paths.codexSessionsDirs.some((d) => d.endsWith("archived_sessions"))).toBe(true);
     expect(paths.claudeProjectsDirs.some((d) => d.includes(".config/claude/projects"))).toBe(true);
     expect(paths.claudeProjectsDirs.some((d) => d.includes("1-work/projects"))).toBe(true);
@@ -874,7 +878,7 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
           },
         }),
         // First turn_context starts child's own suffix; total-only delta is 120k - 90k = 30k input
-        JSON.stringify({ timestamp: "2026-12-15T14:01:00Z", type: "turn_context", payload: { model_name: "gpt-5.3-codex", effort: "high" } }),
+        JSON.stringify({ timestamp: "2026-12-15T14:01:00Z", type: "turn_context", payload: { model_name: "gpt-5.3-codex", effort: "high", collaboration_mode: { settings: { model: null, reasoning_effort: null } } } }),
         JSON.stringify({
           timestamp: "2026-12-15T14:01:05Z",
           type: "event_msg",
@@ -1031,6 +1035,12 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
       db.close();
     }
 
+    const legacy = path.join(paths.antigravityBrainDir, "conv-proto", ".system_generated", "logs");
+    await mkdir(legacy, { recursive: true });
+    await writeFile(path.join(legacy, "transcript.jsonl"), JSON.stringify({
+      source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-15T14:00:00Z",
+      input_tokens: 12_000, output_tokens: 3_400,
+    }) + "\n");
     const agyCursors = new Map();
     const agyDbScan1 = await scanAntigravityLogs({
       brainDir: paths.antigravityBrainDir,
@@ -1056,7 +1066,7 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     });
     expect(agyDbScan2.turns).toHaveLength(0);
 
-    const protoSample2 = buildGenProto(1797343260, "gemini-4-neon", 8_000, 10_000, 2_000, 500);
+    const protoSample2 = buildGenProto(1797343200, "gemini-4-neon", 8_000, 10_000, 2_000, 500);
     const db2 = new DatabaseSync(dbPath);
     try {
       db2.prepare("INSERT INTO gen_metadata (data) VALUES (?)").run(protoSample2);
@@ -1081,6 +1091,7 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
       groups: [
         {
           buckets: [
+            { bucketId: "claude-5h", remainingFraction: 0.1, resetTime: "2026-12-15T19:00:00Z" },
             { bucketId: "gemini-5h", remaining: { case: "remainingFraction", value: 0.75 }, resetTime: "2026-12-15T19:00:00Z" },
             { bucketId: "gemini-weekly", disabled: true, remainingFraction: 0.5, resetTime: "2026-12-22T07:00:00Z" },
           ],
@@ -1096,11 +1107,13 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
       io: createBufferedIo(
         JSON.stringify({
           capturedAt: "2026-12-15T14:10:00Z",
-          quota: { "gemini-5h": { fraction: 0.68, reset: "2026-12-15T19:00:00Z" } },
+          quota: { "claude-5h": { fraction: 0.1, reset: "2026-12-15T19:00:00Z" }, "gemini-5h": { fraction: 0.68, reset: "2026-12-15T19:00:00Z" } },
         }),
       ).io,
     });
-    expect(await readFile(paths.antigravityQuotaFile, "utf8")).toContain('"used_percent":32');
+    const recorded = await readFile(paths.antigravityQuotaFile, "utf8");
+    expect(recorded.trim().split("\n")).toHaveLength(1);
+    expect(recorded).toContain('"used_percent":32');
 
     // 5. Antigravity mid-conversation switch from transcript.jsonl -> transcript_full.jsonl must NOT replay earlier turns
     const switchDir = path.join(paths.antigravityBrainDir, "conv-switch", ".system_generated", "logs");

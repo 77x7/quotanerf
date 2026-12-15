@@ -457,6 +457,20 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       );
       expect((await decodeResponse(meBefore, ContributorProfileResponse)).trust_tier).toBe("community");
 
+      // A failed promotion must leave the same invite available for retry.
+      sqlite.db.exec(`CREATE TRIGGER reject_promotion BEFORE UPDATE OF trust_tier ON contributors
+        BEGIN SELECT RAISE(ABORT, 'promotion failed'); END`);
+      const failed = await call(
+        new Request("http://local/api/v1/auth/invite/redeem", {
+          method: "POST",
+          headers: { authorization: "Bearer " + token },
+          body: JSON.stringify({ invite_code: invite1.invite_code }),
+        }),
+      );
+      expect(failed.status).toBe(500);
+      sqlite.db.exec("DROP TRIGGER reject_promotion");
+      expect(sqlite.db.prepare("SELECT redeemed_at FROM trust_invites").get()?.redeemed_at).toBeNull();
+
       // Redeem invite1 -> promoted to trusted
       const redeem1 = await call(
         new Request("http://local/api/v1/auth/invite/redeem", {

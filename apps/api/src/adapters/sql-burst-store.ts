@@ -165,29 +165,21 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
 
     redeemTrustInvite: (params) =>
       Effect.gen(function* () {
-        const current = yield* sql.first(
-          "SELECT trust_tier FROM contributors WHERE contributor_hash = ? LIMIT 1",
-          [params.contributorHash],
-          ContributorTierRowSchema,
-        );
-        if (current?.trust_tier === "trusted") {
-          return "already_trusted" as const;
-        }
-        // Atomic single-use burn: fails cleanly if expired or already redeemed concurrently.
+        // Guard the contributor in the claim itself so concurrent requests cannot burn two codes.
         const updated = yield* sql.run(
           `UPDATE trust_invites
            SET redeemed_at = ?, redeemed_by_hash = ?
-           WHERE code_hash = ? AND redeemed_at IS NULL AND expires_at > ?`,
-          [params.redeemedAt, params.contributorHash, params.codeHash, params.redeemedAt],
+           WHERE code_hash = ? AND redeemed_at IS NULL AND expires_at > ?
+             AND EXISTS (SELECT 1 FROM contributors WHERE contributor_hash = ? AND trust_tier = 'community')`,
+          [params.redeemedAt, params.contributorHash, params.codeHash, params.redeemedAt, params.contributorHash],
         );
-        if (updated === 0) {
-          return "invalid_or_used" as const;
-        }
-        yield* sql.run(
-          "UPDATE contributors SET trust_tier = 'trusted' WHERE contributor_hash = ?",
+        if (updated > 0) return "redeemed" as const;
+        const current = yield* sql.first(
+          "SELECT trust_tier FROM contributors WHERE contributor_hash = ?",
           [params.contributorHash],
+          ContributorTierRowSchema,
         );
-        return "redeemed" as const;
+        return current?.trust_tier === "trusted" ? "already_trusted" as const : "invalid_or_used" as const;
       }),
 
     hasAcceptedVoteInHour: (params) =>
