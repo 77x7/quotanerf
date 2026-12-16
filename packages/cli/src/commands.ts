@@ -369,14 +369,13 @@ async function maybeResolveAmbiguousAgyUltra(
   if (!detected.some(d => d.provider === "antigravity" && (d.source === "cli" || d.source === "data_only"))) {
     return config;
   }
-  let storedTier: string | undefined;
+  const ambiguous = Schema.fromJsonString(Schema.Struct({ tier: Schema.Literal("google_ai_ultra_ambiguous") }));
   try {
-    const raw = JSON.parse(await readFile(path.join(paths.dataDir, "agy-plan.json"), "utf8")) as { tier?: unknown };
-    if (typeof raw?.tier === "string") storedTier = raw.tier;
+    const plan = await readFile(path.join(paths.dataDir, "agy-plan.json"), "utf8");
+    if (Option.isNone(Schema.decodeUnknownOption(ambiguous)(plan))) return config;
   } catch {
     return config;
   }
-  if (storedTier !== "google_ai_ultra_ambiguous") return config;
 
   if (!io.isTty) {
     io.stdout("Antigravity reports \"Google AI Ultra\" without the price tier. Set yours with:");
@@ -384,7 +383,7 @@ async function maybeResolveAmbiguousAgyUltra(
     return config;
   }
 
-  const picked = await prompts.select({
+  const picked = await prompts.select<PlanTierType | "skip">({
     message: "Antigravity reports \"Google AI Ultra\". Which Ultra plan are you on?",
     options: [
       { value: "google_ai_ultra_100", label: "Google AI Ultra ($100 / 5x)" },
@@ -397,7 +396,7 @@ async function maybeResolveAmbiguousAgyUltra(
     ...config,
     plan_tiers: {
       ...config.plan_tiers,
-      antigravity: picked as PlanTierType,
+      antigravity: picked,
     },
   };
 }

@@ -205,13 +205,8 @@ function Setup({ reportOpen, onReport, expanded }: {
           </dd>
           <dt>How it runs</dt>
           <dd>
-            QuotaNerf checks usage on setup and every 15 minutes. It adds quota tracking to the
-            Claude Code status line and keeps your existing command. Checks with uploads
+            QuotaNerf checks usage on setup and every 15 minutes. Checks with uploads
             averaged 6 MB of RAM in tests on Windows, macOS and Linux. It uses none between checks.
-          </dd>
-          <dd>
-            If readings are missing, QuotaNerf can launch Claude in safe mode to read <code>/usage</code>.
-            It approves trust only for a new, empty private folder. Claude temporarily uses extra RAM.
           </dd>
           <dt>How we verify cuts</dt>
           <dd>

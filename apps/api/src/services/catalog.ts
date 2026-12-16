@@ -114,6 +114,10 @@ async function read(url: string) {
   return response;
 }
 
+function positiveRate(rate: number | undefined, fallback: number) {
+  return rate !== undefined && rate > 0 ? rate : fallback;
+}
+
 export async function verifiedPrices(urls: typeof sources = sources) {
   const index = Schema.decodeUnknownSync(Index)(await (await read(urls.index)).json());
   return Promise.allSettled(PROVIDERS.map(async provider => {
@@ -123,7 +127,7 @@ export async function verifiedPrices(urls: typeof sources = sources) {
     const pageCandidates = await read(urls[provider])
       .then(res => res.text())
       .then(page => standardPrices(provider, page))
-      .catch(() => [] as Price[]);
+      .catch(() => []);
     const pageByModel = new Map<string, Price>();
     const pageCounts = new Map<string, number>();
     for (const row of pageCandidates) {
@@ -142,9 +146,9 @@ export async function verifiedPrices(urls: typeof sources = sources) {
         model: modelId,
         inputPer1M: cost.input,
         outputPer1M: cost.output,
-        cachedInputPer1M: cost.cache_read !== undefined && cost.cache_read > 0 ? cost.cache_read : roundRate(cost.input * 0.1),
-        cacheWritePer1M: cost.cache_write !== undefined && cost.cache_write > 0 ? cost.cache_write : cost.input,
-        reasoningPer1M: cost.reasoning !== undefined && cost.reasoning > 0 ? cost.reasoning : cost.output,
+        cachedInputPer1M: positiveRate(cost.cache_read, roundRate(cost.input * 0.1)),
+        cacheWritePer1M: positiveRate(cost.cache_write, cost.input),
+        reasoningPer1M: positiveRate(cost.reasoning, cost.output),
       };
 
       // If the official vendor page also lists this model cleanly, require input/output agreement

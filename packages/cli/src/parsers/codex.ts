@@ -83,8 +83,7 @@ const CodexLine = Schema.Struct({
 const CodexLineJson = Schema.fromJsonString(CodexLine);
 
 function mapCodexPlanType(raw: string | null | undefined): PlanTier | undefined {
-  if (raw === null || raw === undefined) return undefined;
-  switch (raw.trim().toLowerCase()) {
+  switch (raw?.trim().toLowerCase()) {
     case "pro_lite":
     case "pro-lite":
     case "pro lite":

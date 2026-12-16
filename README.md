@@ -1,35 +1,9 @@
 <div align="center">
-  <a href="https://quotanerf.micr.dev">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/proto-brand/quotanerf-horizontal-light.svg">
-      <img src="apps/web/public/proto-brand/quotanerf-horizontal.svg" width="360" alt="quotanerf">
-    </picture>
-  </a>
+  <a href="https://quotanerf.micr.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="apps/web/public/proto-brand/quotanerf-horizontal-light.svg"><img src="apps/web/public/proto-brand/quotanerf-horizontal.svg" width="360" alt="quotanerf"></picture></a>
   <p>see how far 1% of your quota goes in codex, claude code and antigravity.</p>
-  <a href="https://www.npmjs.com/package/quotanerf">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/npm/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=dark">
-      <img src="https://shieldcn.dev/npm/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=light" alt="npm version">
-    </picture>
-  </a>
-  <a href="https://www.npmjs.com/package/quotanerf">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/npm/dt/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=dark">
-      <img src="https://shieldcn.dev/npm/dt/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=light" alt="total npm downloads">
-    </picture>
-  </a>
-  <a href="https://github.com/Microck/quotanerf/actions/workflows/ci.yml">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/ci/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;workflow=ci.yml&amp;branch=main&amp;mode=dark">
-      <img src="https://shieldcn.dev/github/ci/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;workflow=ci.yml&amp;branch=main&amp;mode=light" alt="ci">
-    </picture>
-  </a>
-  <a href="https://github.com/Microck/quotanerf/blob/main/LICENSE">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/license/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=dark">
-      <img src="https://shieldcn.dev/github/license/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=light" alt="license">
-    </picture>
-  </a>
+  <a href="https://www.npmjs.com/package/quotanerf"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/npm/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=dark"><img src="https://shieldcn.dev/npm/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=light" alt="npm version"></picture></a>
+  <a href="https://github.com/Microck/quotanerf/actions/workflows/ci.yml"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/ci/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;workflow=ci.yml&amp;branch=main&amp;mode=dark"><img src="https://shieldcn.dev/github/ci/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;workflow=ci.yml&amp;branch=main&amp;mode=light" alt="ci"></picture></a>
+  <a href="https://github.com/Microck/quotanerf/blob/main/LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/license/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=dark"><img src="https://shieldcn.dev/github/license/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=light" alt="license"></picture></a>
 </div>
 
 ## did they nerf my plan or did i just use it more?
