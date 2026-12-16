@@ -38,6 +38,17 @@ import {
 const tempDirs: Array<string> = [];
 const activeServers: Array<Server> = [];
 
+function testPaths(homeDir: string) {
+  return resolveCliPaths({
+    homeDir,
+    configDir: path.join(homeDir, ".config", "quotanerf"),
+    dataDir: path.join(homeDir, ".local", "share", "quotanerf"),
+    codexHome: path.join(homeDir, ".codex"),
+    claudeConfigDir: path.join(homeDir, ".claude"),
+    antigravityHome: path.join(homeDir, ".gemini", "antigravity-cli"),
+  });
+}
+
 async function makeTempWorkspace(): Promise<string> {
   const dir = await mkdtemp(path.join(tmpdir(), "quotanerf-cli-test-"));
   tempDirs.push(dir);
@@ -130,7 +141,7 @@ describe("Subscription accounting", () => {
 describe("Codex CLI incremental rollout parser", () => {
   it("extracts mutually exclusive tokens, identifies 5h/7d by window_minutes, and respects byte offsets", async () => {
     const root = await makeTempWorkspace();
-    const paths = resolveCliPaths({ homeDir: root });
+    const paths = testPaths(root);
     const sessionDir = path.join(paths.codexSessionsDir, "2026", "12", "15");
     await mkdir(sessionDir, { recursive: true });
     const rollout = path.join(sessionDir, "rollout-2026-12-15-test.jsonl");
@@ -365,7 +376,7 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
   });
 
   it("enables sharing without prompting, keeps the status line and restores it on uninstall", async () => {
-    const paths = resolveCliPaths({ homeDir: await makeTempWorkspace() });
+    const paths = testPaths(await makeTempWorkspace());
     await mkdir(paths.claudeProjectsDir, { recursive: true });
     const settings = { theme: "dark", statusLine: { type: "command", command: "my-status", padding: 3, refreshInterval: 10 } };
     await writeFile(paths.claudeSettingsFile, JSON.stringify(settings));
@@ -382,7 +393,7 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
   });
 
   it("leaves invalid Claude settings untouched while enabling other providers", async () => {
-    const paths = resolveCliPaths({ homeDir: await makeTempWorkspace() });
+    const paths = testPaths(await makeTempWorkspace());
     await mkdir(paths.claudeProjectsDir, { recursive: true });
     await writeFile(paths.claudeSettingsFile, "{");
     const { io, err } = createBufferedIo();
@@ -393,7 +404,7 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
   });
 
   it("handles a status line that exits without reading Claude input", async () => {
-    const paths = resolveCliPaths({ homeDir: await makeTempWorkspace() });
+    const paths = testPaths(await makeTempWorkspace());
     const { io, err } = createBufferedIo(JSON.stringify({ ignored: "x".repeat(1024 * 1024) }));
     await runCli(["hook", "claude-statusline", "--chain", 'node -e "process.exit(0)"'], { paths, io });
     expect(err).toEqual([]);
@@ -401,7 +412,7 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
 
   it("deduplicates streaming assistant snapshots by message.id and chains/restores settings.json cleanly", async () => {
     const root = await makeTempWorkspace();
-    const paths = resolveCliPaths({ homeDir: root });
+    const paths = testPaths(root);
     const projDir = path.join(paths.claudeProjectsDir, "proj-secret");
     await mkdir(projDir, { recursive: true });
     await mkdir(paths.claudeConfigDir, { recursive: true });
@@ -506,7 +517,7 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
 describe("Antigravity parser, CLI commands, and scheduler", () => {
   it("builds 15-minute scheduler jobs and runs an isolated local sync", async () => {
     const root = await makeTempWorkspace();
-    const paths = resolveCliPaths({ homeDir: root });
+    const paths = testPaths(root);
     const darwinSched = buildSchedulerArtifacts("darwin", paths);
     expect(darwinSched.files[0]?.content).toContain("<integer>900</integer>");
     expect(darwinSched.files[0]?.content).toContain("quotanerf-sync");
@@ -547,7 +558,7 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
 
   it("parses agy usage --json, deduplicates transcript_full over transcript, and executes CLI commands", async () => {
     const root = await makeTempWorkspace();
-    const paths = resolveCliPaths({ homeDir: root });
+    const paths = testPaths(root);
 
     const agyUsageSample = JSON.stringify({
       status: "SUCCESS",
@@ -689,7 +700,7 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
 
   it("blocks symlinked credential paths, tracks Codex total_token_usage watermarks, and carries unfinished intervals across incremental syncs with retryable chunked uploads", async () => {
     const root = await makeTempWorkspace();
-    const paths = resolveCliPaths({ homeDir: root });
+    const paths = testPaths(root);
 
     // 1. Symlink to a credential filename must be rejected even under a benign alias
     const credTarget = path.join(root, ".credentials.json");
@@ -859,7 +870,7 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
 
   it("preserves large pending queues without truncation, retains identical-timestamp turns across sessions, and skips ephemeral npx executables in scheduler resolution", async () => {
     const root = await makeTempWorkspace();
-    const paths = resolveCliPaths({ homeDir: root });
+    const paths = testPaths(root);
 
     // 1. Live pending_turns (>2,000) and pending_uploads (>500) must survive writeState/readState intact
     const pendingTurns = Array.from({ length: 2_050 }, (_, i) => ({
@@ -916,7 +927,7 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
 
     // 2. Two independent Claude sessions emitting identical timestamp & token counts must both be counted
     const multiRoot = await makeTempWorkspace();
-    const multiPaths = resolveCliPaths({ homeDir: multiRoot });
+    const multiPaths = testPaths(multiRoot);
     await writeConfig(multiPaths, { ...createDefaultConfig(), plan_tiers: { claude: "claude_team" } });
     const projA = path.join(multiPaths.claudeProjectsDir, "proj-a");
     const projB = path.join(multiPaths.claudeProjectsDir, "proj-b");
@@ -1003,7 +1014,7 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
 describe("Bounded chunked JSONL parser streaming", () => {
   it("streams multi-chunk Codex, Claude, and Antigravity logs across 64KB boundaries with UTF-8, partial trailing lines, and truncation", async () => {
     const root = await makeTempWorkspace();
-    const paths = resolveCliPaths({ homeDir: root });
+    const paths = testPaths(root);
     const codexDir = path.join(paths.codexSessionsDir, "2026", "12", "15");
     const claudeDir = path.join(paths.claudeProjectsDir, "proj-stream");
     const agyDir = path.join(paths.antigravityBrainDir, "conv-stream", ".system_generated", "logs");
