@@ -1,0 +1,106 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestQuotaAtFivePercentThreshold(t *testing.T) {
+	start, end := clampRoundPercent(0.00035), clampRoundPercent(5.0003)
+	if start != 0.0003 || clampRoundPercent(end-start) != 5 {
+		t.Fatalf("expected a 5%% report from %v to %v", start, end)
+	}
+}
+
+func TestRetryAfterPartialAcknowledgment(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	logPath := filepath.Join(dir, "sent-log.jsonl")
+	c := Config{MachineID: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"}
+	s := State{Version: 1}
+	var quotas []Quota
+	for i := 0; i < 3; i++ {
+		quotas = append(quotas, Quota{Provider: "codex", DetectedPlanTier: "plus_20", WindowType: "7d", ResetsAtIso: "2026-12-19T13:00:00Z", TimestampMs: 1797343200000 + int64(i)*60000, TimestampIso: fmt.Sprintf("2026-12-15T14:0%d:00Z", i), UsedPercent: float64(i * 2)})
+	}
+	s.settle(c, nil, quotas)
+	if len(s.PendingUploads) != 2 {
+		t.Fatal("expected two weekly reports")
+	}
+	if err := s.save(statePath); err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/ingest", http.StatusMovedPermanently)
+			return
+		}
+		if r.Method != http.MethodPost {
+			t.Error("redirect lost POST")
+		}
+		var body struct{ Bursts []Report }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Bursts) != 2 {
+			t.Error("expected complete retry batch")
+		}
+		attempts++
+		if attempts == 1 {
+			fmt.Fprint(w, `{"accepted":1,"excluded":0,"diagnostics":0,"outcomes":[{"index":0,"status":"accepted"}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"accepted":2,"excluded":0,"diagnostics":0,"outcomes":[{"index":0,"status":"accepted"},{"index":1,"status":"accepted"}]}`)
+	}))
+	defer server.Close()
+	if err := s.deliver(server.URL, "302e020100300506032b6570042204200101010101010101010101010101010101010101010101010101010101010101", statePath, logPath); err == nil {
+		t.Fatal("incomplete acknowledgment accepted")
+	}
+	var retry State
+	if err := readJSON(statePath, &retry); err != nil || len(retry.PendingUploads) != 2 {
+		t.Fatal("reports lost on disk")
+	}
+	if err := retry.deliver(server.URL, "302e020100300506032b6570042204200101010101010101010101010101010101010101010101010101010101010101", statePath, logPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := readJSON(statePath, &retry); err != nil || len(retry.PendingUploads) != 0 {
+		t.Fatal("acknowledged reports still queued")
+	}
+}
+
+func TestNoCredentialReads(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "auth.json")
+	if err := os.WriteFile(target, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if safePath(target) == nil {
+		t.Fatal("accepted credential file")
+	}
+	link := filepath.Join(dir, "log.jsonl")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	if safePath(link) == nil {
+		t.Fatal("accepted link to credential file")
+	}
+}
+
+func TestPlanChangeBetweenScans(t *testing.T) {
+	var s State
+	c := Config{MachineID: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"}
+	for i, plan := range []string{"claude_team", "", "claude_pro_20", "claude_team", "claude_team", ""} {
+		if i == 5 {
+			c.PlanTiers = map[string]string{"claude": "claude_max_100"}
+		}
+		s.settle(c, nil, []Quota{{Provider: "claude", DetectedPlanTier: plan, WindowType: "5h", ResetsAtIso: "2026-12-15T19:00:00Z", TimestampMs: 1797343200000 + int64(i)*60000, TimestampIso: fmt.Sprintf("2026-12-15T14:0%d:00Z", i), UsedPercent: float64(i * 6)}})
+		if len(s.PendingUploads) != max(0, i-3) {
+			t.Fatalf("unexpected report count after reading %d: %d", i, len(s.PendingUploads))
+		}
+	}
+	if s.PendingUploads[0].Payload.PlanTier != "claude_team" || s.PendingUploads[1].Payload.PlanTier != "claude_max_100" {
+		t.Fatal("wrong plan")
+	}
+}

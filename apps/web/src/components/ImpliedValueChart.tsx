@@ -42,9 +42,7 @@ interface ComputedChartGeometry {
   readonly timestamps: ReadonlyArray<number>;
   readonly q25Path: string;
   readonly q50Path: string;
-  readonly canaryPath: string;
   readonly bandPath: string;
-  readonly canaryCoords: ReadonlyArray<Coord>;
   readonly labels: ReadonlyArray<DirectLabel>;
   readonly xTicks: ReadonlyArray<TimeTick>;
 }
@@ -105,7 +103,6 @@ function computeChartScale(
     if (v > rawMax) rawMax = v;
   };
   for (const p of points) {
-    include(p.canary_usd);
     include(p.community_q25_usd);
     include(p.community_q50_usd);
     include(p.ci95_low_usd);
@@ -172,28 +169,18 @@ function layoutDirectLabels(
   points: ReadonlyArray<TimeseriesPoint>,
   scale: ChartScale,
 ): ReadonlyArray<DirectLabel> {
-  let canary: number | null = null;
   let q25: number | null = null;
   let q50: number | null = null;
 
   for (let i = points.length - 1; i >= 0; i--) {
     const p = points[i];
     if (p === undefined) continue;
-    if (canary === null && p.canary_usd !== null) canary = p.canary_usd;
     if (q25 === null && p.community_q25_usd !== null) q25 = p.community_q25_usd;
     if (q50 === null && p.community_q50_usd !== null) q50 = p.community_q50_usd;
-    if (canary !== null && q25 !== null && q50 !== null) break;
+    if (q25 !== null && q50 !== null) break;
   }
 
   const candidates: Array<Omit<DirectLabel, "y">> = [];
-  if (canary !== null) {
-    candidates.push({
-      id: "canary",
-      text: `Canary $${canary.toFixed(2)}`,
-      color: "var(--series-canary)",
-      rawY: scale.yForValue(canary),
-    });
-  }
   if (q25 !== null) {
     candidates.push({
       id: "q25",
@@ -245,7 +232,6 @@ function computeChartGeometry(
   const scale = computeChartScale(points, timestamps, baseline7dUsd);
   const q25Coords: Array<Coord> = [];
   const q50Coords: Array<Coord> = [];
-  const canaryCoords: Array<Coord> = [];
   const ciUpper: Array<Coord> = [];
   const ciLower: Array<Coord> = [];
 
@@ -256,7 +242,6 @@ function computeChartGeometry(
     const x = scale.xForTimestamp(ts);
     if (pt.community_q25_usd !== null) q25Coords.push({ x, y: scale.yForValue(pt.community_q25_usd) });
     if (pt.community_q50_usd !== null) q50Coords.push({ x, y: scale.yForValue(pt.community_q50_usd) });
-    if (pt.canary_usd !== null) canaryCoords.push({ x, y: scale.yForValue(pt.canary_usd) });
     if (pt.ci95_high_usd !== null && pt.ci95_low_usd !== null) {
       ciUpper.push({ x, y: scale.yForValue(pt.ci95_high_usd) });
       ciLower.push({ x, y: scale.yForValue(pt.ci95_low_usd) });
@@ -268,9 +253,7 @@ function computeChartGeometry(
     timestamps,
     q25Path: q25Coords.length >= 2 ? buildPolylinePath(q25Coords) : "",
     q50Path: q50Coords.length >= 2 ? buildPolylinePath(q50Coords) : "",
-    canaryPath: canaryCoords.length >= 2 ? buildPolylinePath(canaryCoords) : "",
     bandPath: buildBandPath(ciUpper, ciLower),
-    canaryCoords,
     labels: layoutDirectLabels(points, scale),
     xTicks: buildTimeTicks(scale),
   };
@@ -284,9 +267,6 @@ function ActiveReadoutBar({ point }: { readonly point: TimeseriesPoint }) {
     >
       <span style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
         {formatShortUtc(point.bucket_utc)} UTC
-      </span>
-      <span style={{ color: "var(--series-canary)" }}>
-        Canary {point.canary_usd !== null ? `$${point.canary_usd.toFixed(2)}` : "-"}
       </span>
       <span style={{ color: "var(--series-q25)" }}>
         Q25 {point.community_q25_usd !== null ? `$${point.community_q25_usd.toFixed(2)}` : "-"}
@@ -450,28 +430,6 @@ export function ImpliedValueChart({
           />
         )}
 
-        {geom.canaryPath.length > 0 && (
-          <path
-            d={geom.canaryPath}
-            fill="none"
-            stroke="var(--series-canary)"
-            strokeWidth={2.25}
-            strokeLinejoin="round"
-          />
-        )}
-
-        {geom.canaryCoords.map((pt, idx) => (
-          <circle
-            key={idx}
-            cx={pt.x}
-            cy={pt.y}
-            r={2.8}
-            fill="var(--bg-surface)"
-            stroke="var(--series-canary)"
-            strokeWidth={1.6}
-          />
-        ))}
-
         {isHovering && activePoint !== undefined && activeTs !== undefined && (
           <g>
             <line
@@ -488,14 +446,6 @@ export function ImpliedValueChart({
                 cy={geom.scale.yForValue(activePoint.community_q25_usd)}
                 r={4}
                 fill="var(--series-q25)"
-              />
-            )}
-            {activePoint.canary_usd !== null && (
-              <circle
-                cx={geom.scale.xForTimestamp(activeTs)}
-                cy={geom.scale.yForValue(activePoint.canary_usd)}
-                r={4.2}
-                fill="var(--series-canary)"
               />
             )}
           </g>

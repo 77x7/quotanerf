@@ -16,6 +16,7 @@ export interface BurstClassification {
   readonly reason?: string;
 }
 
+export const MIN_REPORT_DELTA = { "5h": 2, "7d": 1 } as const;
 const MAX_5H_BURST_MS = 6 * 60 * 60 * 1000;
 const MAX_7D_BURST_MS = 48 * 60 * 60 * 1000;
 const MAX_WINDOW_CUMULATIVE_PCT = 105;
@@ -53,7 +54,6 @@ export function intervalsOverlap(
 export function classifyIncomingBurst(
   incoming: TelemetryPayload,
   existingForContributor: ReadonlyArray<ExistingBurstInterval>,
-  options?: { readonly isCanary?: boolean },
 ): BurstClassification {
   const startMs = Date.parse(incoming.start_ts);
   const endMs = Date.parse(incoming.end_ts);
@@ -88,7 +88,7 @@ export function classifyIncomingBurst(
     return { status: "monotonicity_rejected", reason: "non-positive delta_pct" };
   }
 
-  const minDelta = options?.isCanary === true ? 0.1 : incoming.window_type === "5h" ? 2.0 : 1.0;
+  const minDelta = MIN_REPORT_DELTA[incoming.window_type];
   if (incoming.delta_pct < minDelta) {
     return {
       status: "outlier_excluded",

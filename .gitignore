@@ -1,3 +1,4 @@
+apps/web/public/updates/
 node_modules/
 dist/
 .alchemy/

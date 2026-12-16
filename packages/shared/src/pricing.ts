@@ -1,7 +1,5 @@
 import type { Provider } from "./schemas.ts";
 
-export const PRICING_VERSION = "2026-12-15-frozen-v1";
-
 /**
  * Frozen public API list prices in USD per 1,000,000 mutually exclusive tokens.
  * Keeping these frozen prevents provider API price cuts or hikes from masquerading
@@ -32,42 +30,50 @@ export interface ReferenceWorkload {
   readonly frozenUsd: number;
 }
 
-export const MODEL_PRICING: ReadonlyMap<string, TokenPriceRates> = new Map([
-  // OpenAI Codex models (Dec 2026 frozen reference rates)
-  ["gpt-5.3-codex", { inputPer1M: 2.5, cachedInputPer1M: 0.25, cacheWritePer1M: 2.5, outputPer1M: 15.0, reasoningPer1M: 15.0 }],
-  ["gpt-5.4-codex", { inputPer1M: 2.5, cachedInputPer1M: 0.25, cacheWritePer1M: 2.5, outputPer1M: 15.0, reasoningPer1M: 15.0 }],
-  ["gpt-5.4-mini", { inputPer1M: 0.75, cachedInputPer1M: 0.075, cacheWritePer1M: 0.75, outputPer1M: 4.5, reasoningPer1M: 4.5 }],
-  ["gpt-5.5", { inputPer1M: 3.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.0, outputPer1M: 18.0, reasoningPer1M: 18.0 }],
-  ["gpt-5.6-sol", { inputPer1M: 3.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.0, outputPer1M: 18.0, reasoningPer1M: 18.0 }],
-  ["gpt-5.6-terra", { inputPer1M: 5.0, cachedInputPer1M: 0.5, cacheWritePer1M: 5.0, outputPer1M: 25.0, reasoningPer1M: 25.0 }],
-  // Anthropic Claude Code models (Dec 2026 frozen reference rates)
-  ["claude-sonnet-4-5", { inputPer1M: 3.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.75, outputPer1M: 15.0, reasoningPer1M: 15.0 }],
-  ["claude-sonnet-4-6", { inputPer1M: 3.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.75, outputPer1M: 15.0, reasoningPer1M: 15.0 }],
-  ["claude-opus-4-5", { inputPer1M: 5.0, cachedInputPer1M: 0.5, cacheWritePer1M: 6.25, outputPer1M: 25.0, reasoningPer1M: 25.0 }],
-  ["claude-opus-4-6", { inputPer1M: 5.0, cachedInputPer1M: 0.5, cacheWritePer1M: 6.25, outputPer1M: 25.0, reasoningPer1M: 25.0 }],
-  ["claude-haiku-4-5", { inputPer1M: 1.0, cachedInputPer1M: 0.1, cacheWritePer1M: 1.25, outputPer1M: 5.0, reasoningPer1M: 5.0 }],
-  // Google Antigravity / Gemini models (Dec 2026 frozen reference rates)
-  ["gemini-3.8-flash", { inputPer1M: 0.5, cachedInputPer1M: 0.05, cacheWritePer1M: 0.5, outputPer1M: 3.0, reasoningPer1M: 3.0 }],
-  ["gemini-4-neon", { inputPer1M: 2.0, cachedInputPer1M: 0.2, cacheWritePer1M: 2.0, outputPer1M: 12.0, reasoningPer1M: 12.0 }],
-  ["gemini-4-carbon", { inputPer1M: 3.5, cachedInputPer1M: 0.35, cacheWritePer1M: 3.5, outputPer1M: 16.0, reasoningPer1M: 16.0 }],
-  ["gemini-4-hydrogen", { inputPer1M: 0.6, cachedInputPer1M: 0.06, cacheWritePer1M: 0.6, outputPer1M: 3.5, reasoningPer1M: 3.5 }],
-]);
+interface CatalogRevision {
+  readonly version: string;
+  readonly additions: readonly (TokenPriceRates & { readonly provider: Provider; readonly model: string })[];
+}
 
-const DEFAULT_PROVIDER_PRICING = {
-  codex: { inputPer1M: 2.5, cachedInputPer1M: 0.25, cacheWritePer1M: 2.5, outputPer1M: 15.0, reasoningPer1M: 15.0 },
-  claude: { inputPer1M: 3.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.75, outputPer1M: 15.0, reasoningPer1M: 15.0 },
-  antigravity: { inputPer1M: 2.0, cachedInputPer1M: 0.2, cacheWritePer1M: 2.0, outputPer1M: 12.0, reasoningPer1M: 12.0 },
-} as const satisfies Record<Provider, TokenPriceRates>;
+// Append reviewed models in a new revision. Never reprice a published reference.
+const revisions: readonly CatalogRevision[] = [{
+  version: "2026-12-15-frozen-v1",
+  additions: [
+    { provider: "codex", model: "gpt-5.3-codex", inputPer1M: 2.5, cachedInputPer1M: 0.25, cacheWritePer1M: 2.5, outputPer1M: 15.0, reasoningPer1M: 15.0 },
+    { provider: "codex", model: "gpt-5.4-codex", inputPer1M: 2.5, cachedInputPer1M: 0.25, cacheWritePer1M: 2.5, outputPer1M: 15.0, reasoningPer1M: 15.0 },
+    { provider: "codex", model: "gpt-5.4-mini", inputPer1M: 0.75, cachedInputPer1M: 0.075, cacheWritePer1M: 0.75, outputPer1M: 4.5, reasoningPer1M: 4.5 },
+    { provider: "codex", model: "gpt-5.5", inputPer1M: 3.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.0, outputPer1M: 18.0, reasoningPer1M: 18.0 },
+    { provider: "codex", model: "gpt-5.6-sol", inputPer1M: 3.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.0, outputPer1M: 18.0, reasoningPer1M: 18.0 },
+    { provider: "codex", model: "gpt-5.6-terra", inputPer1M: 5.0, cachedInputPer1M: 0.5, cacheWritePer1M: 5.0, outputPer1M: 25.0, reasoningPer1M: 25.0 },
+    { provider: "claude", model: "claude-sonnet-4-5", inputPer1M: 3.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.75, outputPer1M: 15.0, reasoningPer1M: 15.0 },
+    { provider: "claude", model: "claude-sonnet-4-6", inputPer1M: 3.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.75, outputPer1M: 15.0, reasoningPer1M: 15.0 },
+    { provider: "claude", model: "claude-opus-4-5", inputPer1M: 5.0, cachedInputPer1M: 0.5, cacheWritePer1M: 6.25, outputPer1M: 25.0, reasoningPer1M: 25.0 },
+    { provider: "claude", model: "claude-opus-4-6", inputPer1M: 5.0, cachedInputPer1M: 0.5, cacheWritePer1M: 6.25, outputPer1M: 25.0, reasoningPer1M: 25.0 },
+    { provider: "claude", model: "claude-haiku-4-5", inputPer1M: 1.0, cachedInputPer1M: 0.1, cacheWritePer1M: 1.25, outputPer1M: 5.0, reasoningPer1M: 5.0 },
+    { provider: "antigravity", model: "gemini-3.8-flash", inputPer1M: 0.5, cachedInputPer1M: 0.05, cacheWritePer1M: 0.5, outputPer1M: 3.0, reasoningPer1M: 3.0 },
+    { provider: "antigravity", model: "gemini-4-neon", inputPer1M: 2.0, cachedInputPer1M: 0.2, cacheWritePer1M: 2.0, outputPer1M: 12.0, reasoningPer1M: 12.0 },
+    { provider: "antigravity", model: "gemini-4-carbon", inputPer1M: 3.5, cachedInputPer1M: 0.35, cacheWritePer1M: 3.5, outputPer1M: 16.0, reasoningPer1M: 16.0 },
+    { provider: "antigravity", model: "gemini-4-hydrogen", inputPer1M: 0.6, cachedInputPer1M: 0.06, cacheWritePer1M: 0.6, outputPer1M: 3.5, reasoningPer1M: 3.5 },
+  ],
+}];
 
-export function resolveTokenPrices(provider: Provider, model?: string): TokenPriceRates {
-  if (model !== undefined) {
-    const exact = MODEL_PRICING.get(model);
-    if (exact !== undefined) return exact;
-    for (const [prefix, rates] of MODEL_PRICING.entries()) {
-      if (model.startsWith(prefix)) return rates;
-    }
-  }
-  return DEFAULT_PROVIDER_PRICING[provider];
+export const PRICING_VERSION = revisions[revisions.length - 1]!.version;
+export const PRICING_TABLE = revisions.flatMap(revision => revision.additions);
+const byModel = new Map<string, TokenPriceRates>();
+for (const row of PRICING_TABLE) {
+  const key = `${row.provider}:${row.model}`;
+  if (byModel.has(key)) throw new Error(`Duplicate frozen rate for ${key}`);
+  byModel.set(key, row);
+}
+
+const EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh|max)$/;
+
+export function normalizePricingModel(model: string): string {
+  return model.replace(EFFORT_SUFFIX, "");
+}
+
+export function resolveTokenPrices(provider: Provider, model: string) {
+  return byModel.get(`${provider}:${model}`) ?? byModel.get(`${provider}:${normalizePricingModel(model)}`);
 }
 
 export interface TokenCountVector {
@@ -102,6 +108,7 @@ function makeReferenceWorkload(
   },
 ): ReferenceWorkload {
   const rates = resolveTokenPrices(provider, referenceModel);
+  if (!rates) throw new Error(`Missing reference price for ${referenceModel}`);
   const frozenUsd = computeTokenUsd(
     {
       delta_input_tokens: counts.inputTokens,

@@ -1,14 +1,15 @@
-import { open, readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { Option, Schema } from "effect";
 import {
   formatUtcIso,
   WindowType,
-  type PlanTier,
+  PlanTier,
   type Provider,
   type ReasoningEffort,
   type WindowType as WindowTypeValue,
 } from "@quotanerf/shared";
+import type { FileCursor } from "../config.ts";
 import { assertPathNotCredential } from "../paths.ts";
 
 /**
@@ -54,14 +55,24 @@ export interface ProviderScanResult {
   readonly bytesRead: number;
 }
 
-export interface IncrementalReadResult {
-  readonly text: string;
+export interface StreamScanResult {
   readonly bytesRead: number;
   readonly nextOffset: number;
   readonly fileSize: number;
 }
 
+export interface ScanAppendedLinesOptions {
+  readonly filePath: string;
+  readonly previousOffset: number;
+  readonly chunkBuffer?: Buffer | undefined;
+  readonly shouldDecodeLine?: ((lineBytes: Buffer) => boolean) | undefined;
+  readonly onLine: (line: string) => void;
+}
+
+export const STREAM_CHUNK_BYTES = 64 * 1024;
+
 const StoredQuotaLine = Schema.Struct({
+  detected_plan_tier: Schema.optionalKey(PlanTier),
   ts: Schema.String,
   window_type: WindowType,
   used_percent: Schema.Finite,
@@ -71,73 +82,133 @@ const StoredQuotaLine = Schema.Struct({
 });
 const StoredQuotaLineJson = Schema.fromJsonString(StoredQuotaLine);
 
+function dispatchLineBytes(
+  rawBuf: Buffer,
+  shouldDecodeLine: ((lineBytes: Buffer) => boolean) | undefined,
+  onLine: (line: string) => void,
+): void {
+  if (shouldDecodeLine && !shouldDecodeLine(rawBuf)) return;
+  const line = rawBuf.toString("utf8").trim();
+  if (line) onLine(line);
+}
+
 /**
- * Read only bytes appended since previousOffset (resetting to 0 if the file was truncated).
+ * Stream complete newline-terminated lines appended since previousOffset using a
+ * reusable 64 KB chunk buffer so peak memory is bounded by the largest single line
+ * rather than total appended file size. Trailing bytes without a final `\n` remain
+ * unconsumed so half-written lines retry cleanly on the next wakeup.
  * Guards every read through assertPathNotCredential.
  */
-export async function readAppendedBytes(
-  filePath: string,
-  previousOffset: number,
-): Promise<IncrementalReadResult> {
-  assertPathNotCredential(filePath);
-  const info = await stat(filePath);
+export async function scanAppendedLines(
+  options: ScanAppendedLinesOptions,
+): Promise<StreamScanResult> {
+  assertPathNotCredential(options.filePath);
+  const info = await stat(options.filePath);
   const fileSize = info.size;
-  const startOffset = previousOffset > fileSize ? 0 : Math.max(0, previousOffset);
-  const length = fileSize - startOffset;
-  if (length <= 0) {
-    return { text: "", bytesRead: 0, nextOffset: fileSize, fileSize };
+  const startOffset = options.previousOffset > fileSize ? 0 : Math.max(0, options.previousOffset);
+  if (fileSize - startOffset <= 0) {
+    return { bytesRead: 0, nextOffset: fileSize, fileSize };
   }
 
-  const handle = await open(filePath, "r");
+  const chunkBuf = options.chunkBuffer ?? Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  const handle = await open(options.filePath, "r");
+  let readPos = startOffset;
+  let consumedBytes = 0;
+  let pendingParts: Array<Buffer> = [];
+  let pendingBytes = 0;
+
   try {
-    const buffer = Buffer.allocUnsafe(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, startOffset);
-    const slice = buffer.subarray(0, bytesRead);
-    // Stop at the last complete newline so a half-written JSONL line is retried next wakeup.
-    const lastNewline = slice.lastIndexOf(0x0a);
-    if (lastNewline === -1) {
-      return { text: "", bytesRead: 0, nextOffset: startOffset, fileSize };
+    while (readPos < fileSize) {
+      const toRead = Math.min(chunkBuf.length, fileSize - readPos);
+      const { bytesRead } = await handle.read(chunkBuf, 0, toRead, readPos);
+      if (bytesRead <= 0) break;
+      readPos += bytesRead;
+
+      const chunk = chunkBuf.subarray(0, bytesRead);
+      let cursor = 0;
+      while (cursor < chunk.length) {
+        const nlIdx = chunk.indexOf(0x0a, cursor);
+        if (nlIdx === -1) {
+          const tail = chunk.subarray(cursor);
+          // The next read overwrites the reusable buffer.
+          pendingParts.push(Buffer.from(tail));
+          pendingBytes += tail.length;
+          break;
+        }
+        const segment = chunk.subarray(cursor, nlIdx);
+        consumedBytes += pendingBytes + segment.length + 1;
+
+        if (pendingParts.length === 0) {
+          dispatchLineBytes(segment, options.shouldDecodeLine, options.onLine);
+        } else {
+          pendingParts.push(segment);
+          const joined = Buffer.concat(pendingParts, pendingBytes + segment.length);
+          pendingParts = [];
+          pendingBytes = 0;
+          dispatchLineBytes(joined, options.shouldDecodeLine, options.onLine);
+        }
+        cursor = nlIdx + 1;
+      }
     }
-    const complete = slice.subarray(0, lastNewline + 1);
-    return {
-      text: complete.toString("utf8"),
-      bytesRead: complete.length,
-      nextOffset: startOffset + complete.length,
-      fileSize,
-    };
   } finally {
     await handle.close();
   }
+
+  return {
+    bytesRead: consumedBytes,
+    nextOffset: startOffset + consumedBytes,
+    fileSize,
+  };
 }
 
 export async function readStoredQuotaFile(
   provider: Provider,
   quotaFilePath: string,
+  options?: {
+    readonly cursors?: Map<string, FileCursor> | undefined;
+    readonly ignoreCursors?: boolean | undefined;
+    readonly chunkBuffer?: Buffer | undefined;
+  },
 ): Promise<ReadonlyArray<QuotaSnapshotEvent>> {
   const quotas: Array<QuotaSnapshotEvent> = [];
+  const useCursor = options?.cursors !== undefined && options.ignoreCursors !== true;
+  const prevOffset = useCursor ? (options.cursors?.get(quotaFilePath)?.offset ?? 0) : 0;
+
   try {
-    assertPathNotCredential(quotaFilePath);
-    const quotaRaw = await readFile(quotaFilePath, "utf8");
-    for (const rawLine of quotaRaw.split("\n")) {
-      const line = rawLine.trim();
-      if (line.length === 0) continue;
-      const decoded = Schema.decodeUnknownOption(StoredQuotaLineJson)(line);
-      if (Option.isNone(decoded)) continue;
-      const q = decoded.value;
-      const tsMs = Date.parse(q.ts);
-      if (Number.isNaN(tsMs)) continue;
-      quotas.push({
-        provider,
-        timestamp_ms: tsMs,
-        timestamp_iso: q.ts,
-        window_type: q.window_type,
-        used_percent: q.used_percent,
-        resets_at_iso: q.resets_at,
-        model: q.model,
-        cli_version: q.cli_version,
+    const res = await scanAppendedLines({
+      filePath: quotaFilePath,
+      previousOffset: prevOffset,
+      chunkBuffer: options?.chunkBuffer,
+      onLine: (line) => {
+        const decoded = Schema.decodeUnknownOption(StoredQuotaLineJson)(line);
+        if (Option.isNone(decoded)) return;
+        const q = decoded.value;
+        const tsMs = Date.parse(q.ts);
+        if (Number.isNaN(tsMs)) return;
+        quotas.push({
+          provider,
+          timestamp_ms: tsMs,
+          timestamp_iso: q.ts,
+          window_type: q.window_type,
+          used_percent: q.used_percent,
+          resets_at_iso: q.resets_at,
+          model: q.model,
+          cli_version: q.cli_version,
+          detected_plan_tier: q.detected_plan_tier,
+        });
+      },
+    });
+    if (useCursor && res.bytesRead > 0) {
+      options.cursors?.set(quotaFilePath, {
+        path: quotaFilePath,
+        offset: res.nextOffset,
+        inode_size: res.fileSize,
       });
     }
-  } catch {
+  } catch (cause) {
+    if (cause instanceof Error && cause.message.startsWith("Privacy violation blocked:")) {
+      throw cause;
+    }
     // Quota log does not exist yet before the first recorded quota sample.
   }
   return quotas;
@@ -187,18 +258,10 @@ export async function walkMatchingFiles(
   return results;
 }
 
-export function normalizeModelId(raw: string | undefined, fallback: string): string {
+export function normalizeModelId(raw: string | undefined, fallback = "unknown"): string {
   if (raw === undefined || raw.trim().length === 0) return fallback;
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64);
-  if (/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleaned)) {
-    return cleaned;
-  }
-  return fallback;
+  const cleaned = raw.trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleaned) ? cleaned : "unknown";
 }
 
 export function normalizeCliVersion(raw: string | undefined): string {

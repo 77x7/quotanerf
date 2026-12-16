@@ -6,10 +6,39 @@ on:
   pull_request:
 
 jobs:
+  scheduler:
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: packages/cli/runner/go.mod
+          cache: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.11.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter quotanerf build
+      - run: go test ./...
+        working-directory: packages/cli/runner
+      - run: node tools/benchmark-sync.mjs
+      - run: pnpm exec vitest run packages/cli/test/cli.test.ts -t "builds 15-minute|preserves large pending"
+
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: packages/cli/runner/go.mod
+          cache: false
       - uses: pnpm/action-setup@v4
         with:
           version: 12.11.2
@@ -19,6 +48,16 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      - name: Check Effect projects
+        run: |
+          for project in packages/shared packages/cli apps/api apps/web; do
+            pnpm dlx @effect/tsgo@0.78.0 tsc --noEmit -p "$project"
+          done
       - run: pnpm lint
+      - run: pnpm --filter @quotanerf/web exec playwright install --with-deps chromium --only-shell
+      - run: pnpm --filter @quotanerf/web lint:alignment
       - run: pnpm build
+      - run: go test ./...
+        working-directory: packages/cli/runner
+      - run: node tools/benchmark-sync.mjs
       - run: pnpm test

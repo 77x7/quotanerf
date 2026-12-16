@@ -1,3 +1,4 @@
+import { Methodology } from "./Methodology.tsx";
 import { useState } from "react";
 import {
   PROVIDERS,
@@ -72,14 +73,7 @@ export function DataAndCliSection({ snapshots, methodology }: DataAndCliSectionP
       </div>
 
       <div className="surface-panel p-5 lg:col-span-7">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="text-base font-semibold tracking-tight">Public daily snapshots and methodology</h2>
-          {methodology !== null && (
-            <span className="text-xs font-mono-num" style={{ color: "var(--ink-muted)" }}>
-              Pricing table {methodology.pricing_version}
-            </span>
-          )}
-        </div>
+        <h2 className="text-base font-semibold tracking-tight">Public daily snapshots and methodology</h2>
 
         <div className="mt-4 overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
@@ -90,14 +84,13 @@ export function DataAndCliSection({ snapshots, methodology }: DataAndCliSectionP
               >
                 <th className="py-2 font-medium">Date (UTC)</th>
                 <th className="py-2 text-right font-medium">Bursts</th>
-                <th className="py-2 text-right font-medium">Canary</th>
                 <th className="py-2 text-right font-medium">Export</th>
               </tr>
             </thead>
             <tbody className="font-mono-num">
               {snapshots.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="py-4 font-sans" style={{ color: "var(--ink-secondary)" }}>
+                  <td colSpan={3} className="py-4 font-sans" style={{ color: "var(--ink-secondary)" }}>
                     No nightly R2 snapshots published yet.
                   </td>
                 </tr>
@@ -110,7 +103,6 @@ export function DataAndCliSection({ snapshots, methodology }: DataAndCliSectionP
                   >
                     <td className="py-2">{snap.date_utc}</td>
                     <td className="py-2 text-right">{snap.burst_count.toLocaleString()}</td>
-                    <td className="py-2 text-right">{snap.canary_count.toLocaleString()}</td>
                     <td className="py-2 text-right space-x-3">
                       <a
                         href={snapshotDownloadUrl(snap.json_key)}
@@ -139,32 +131,37 @@ export function DataAndCliSection({ snapshots, methodology }: DataAndCliSectionP
             className="mt-5 border-t pt-4 text-xs"
             style={{ borderColor: "var(--border-hairline)", color: "var(--ink-secondary)" }}
           >
-            <div className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
-              {methodology.estimator.model}
-            </div>
-            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
-              {PROVIDERS.map((p) => methodology.reference_workloads[p]).map((w) => (
-                <div
-                  key={w.provider}
-                  className="rounded p-2.5"
-                  style={{ backgroundColor: "var(--bg-subtle)" }}
-                >
-                  <div className="font-medium" style={{ color: "var(--ink-primary)" }}>
-                    <span className="capitalize">{w.provider}</span>{" "}
-                    <span className="font-mono-num text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                      {w.referenceModel}
-                    </span>
+            <Methodology quorum={methodology.quorum} />
+            <details className="mt-4">
+              <summary className="cursor-pointer">Calculation details</summary>
+              <p className="my-2">Pricing table {methodology.pricing_version}</p>
+              <div className="font-mono-num" style={{ color: "var(--ink-primary)" }}>
+                {methodology.estimator.model}
+              </div>
+              <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {PROVIDERS.map((p) => methodology.reference_workloads[p]).map((w) => (
+                  <div
+                    key={w.provider}
+                    className="rounded p-2.5"
+                    style={{ backgroundColor: "var(--bg-subtle)" }}
+                  >
+                    <div className="font-medium" style={{ color: "var(--ink-primary)" }}>
+                      <span className="capitalize">{w.provider}</span>{" "}
+                      <span className="font-mono-num text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                        {w.referenceModel}
+                      </span>
+                    </div>
+                    <div className="mt-1 font-mono-num">
+                      {Math.round(w.inputTokens / 1000)}k in, {Math.round(w.cachedTokens / 1000)}k cached,{" "}
+                      {Math.round(w.outputTokens / 1000)}k out, {Math.round(w.reasoningTokens / 1000)}k reason
+                    </div>
+                    <div className="mt-0.5 font-mono-num" style={{ color: "var(--ink-muted)" }}>
+                      Reference value ${w.frozenUsd.toFixed(2)}
+                    </div>
                   </div>
-                  <div className="mt-1 font-mono-num">
-                    {Math.round(w.inputTokens / 1000)}k in, {Math.round(w.cachedTokens / 1000)}k cached,{" "}
-                    {Math.round(w.outputTokens / 1000)}k out, {Math.round(w.reasoningTokens / 1000)}k reason
-                  </div>
-                  <div className="mt-0.5 font-mono-num" style={{ color: "var(--ink-muted)" }}>
-                    Frozen basket ${w.frozenUsd.toFixed(2)}
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            </details>
           </div>
         )}
       </div>

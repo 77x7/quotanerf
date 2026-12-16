@@ -1,20 +1,5 @@
 -- QuotaNerf D1 / SQLite canonical schema
--- Privacy guarantee: never stores raw GitHub IDs, emails, prompts, file paths, or client IPs.
-
-CREATE TABLE IF NOT EXISTS contributors (
-  contributor_hash TEXT PRIMARY KEY,
-  account_age_days INTEGER NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS contributor_tokens (
-  token_hash TEXT PRIMARY KEY,
-  contributor_hash TEXT NOT NULL REFERENCES contributors(contributor_hash) ON DELETE CASCADE,
-  created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_contributor_tokens_contributor
-  ON contributor_tokens (contributor_hash);
+-- Privacy guarantee: never stores emails, prompts, file paths, or client IPs.
 
 CREATE TABLE IF NOT EXISTS raw_bursts (
   id TEXT PRIMARY KEY,

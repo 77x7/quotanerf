@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { accessSync, constants as fsConstants } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { CliPaths } from "./paths.ts";
 
@@ -12,12 +14,14 @@ export type SchedulerPlatform = "darwin" | "linux" | "win32";
 export interface SchedulerInvocation {
   readonly argv: ReadonlyArray<string>;
   readonly envPath: string;
+  readonly bundle?: { source: string; destination: string };
 }
 
 export interface SchedulerArtifact {
   readonly platform: SchedulerPlatform;
   readonly files: ReadonlyArray<{ readonly path: string; readonly content: string }>;
   readonly enableCommand: ReadonlyArray<string>;
+  readonly startCommand?: readonly [string, ...string[]];
   readonly disableCommand: ReadonlyArray<string>;
 }
 
@@ -40,9 +44,8 @@ function isEphemeralNpxPath(candidate: string): boolean {
 }
 
 export interface ResolveSchedulerOptions {
-  readonly entryScript?: string | undefined;
+  readonly source?: string;
   readonly envPath?: string | undefined;
-  readonly execPath?: string | undefined;
 }
 
 function stripEphemeralPathEntries(envPath: string): string {
@@ -53,29 +56,11 @@ function stripEphemeralPathEntries(envPath: string): string {
     .join(sep);
 }
 
-function findExecutableOnPath(
-  binary: string,
-  envPath: string,
-  skipEphemeral = false,
-): string | null {
-  const sep = process.platform === "win32" ? ";" : ":";
-  const exts = process.platform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
-  for (const dir of envPath.split(sep)) {
-    if (dir.trim().length === 0) continue;
-    for (const ext of exts) {
-      const candidate = path.join(dir, binary + ext);
-      if (skipEphemeral && isEphemeralNpxPath(candidate)) continue;
-      if (isReadableFile(candidate)) return candidate;
-    }
-  }
-  return null;
-}
-
 /**
  * Resolve a self-contained runnable command for OS schedulers (launchd, systemd --user,
  * Windows Task Scheduler) that do not inherit interactive shell profiles or temporary npx PATHs.
  */
-export function resolveSchedulerInvocation(options?: ResolveSchedulerOptions): SchedulerInvocation {
+export function resolveSchedulerInvocation(paths: CliPaths, options?: ResolveSchedulerOptions): SchedulerInvocation {
   const rawEnvPath =
     options?.envPath ??
     process.env["PATH"] ??
@@ -83,32 +68,15 @@ export function resolveSchedulerInvocation(options?: ResolveSchedulerOptions): S
       ? "C:\\Windows\\System32"
       : "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
   const cleanEnvPath = stripEphemeralPathEntries(rawEnvPath);
-  const execPath = options?.execPath ?? process.execPath;
-  const entryScript = options?.entryScript ?? process.argv[1];
-
-  if (
-    entryScript !== undefined &&
-    entryScript.length > 0 &&
-    !isEphemeralNpxPath(entryScript) &&
-    isReadableFile(entryScript)
-  ) {
-    return {
-      argv: [execPath, path.resolve(entryScript), "sync"],
-      envPath: cleanEnvPath,
-    };
-  }
-
-  const globalBin = findExecutableOnPath("quotanerf", rawEnvPath, true);
-  if (globalBin !== null && !isEphemeralNpxPath(globalBin)) {
-    return { argv: [globalBin, "sync"], envPath: cleanEnvPath };
-  }
-
-  const npxBin = findExecutableOnPath("npx", rawEnvPath, true);
-  if (npxBin !== null) {
-    return { argv: [npxBin, "--yes", "quotanerf", "sync"], envPath: cleanEnvPath };
-  }
-
-  return { argv: [execPath, "quotanerf", "sync"], envPath: cleanEnvPath };
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const name = `sync-${process.platform}-${process.arch}${ext}`;
+  const source = options?.source ?? fileURLToPath(new URL(name, import.meta.url));
+  const destination = path.join(paths.dataDir, "quotanerf-sync" + ext);
+  return {
+    argv: process.platform === "win32" ? [destination] : [destination, paths.configDir, paths.dataDir],
+    envPath: cleanEnvPath,
+    bundle: { source, destination },
+  };
 }
 
 function xmlEscape(value: string): string {
@@ -119,14 +87,10 @@ function xmlEscape(value: string): string {
     .replaceAll('"', "&quot;");
 }
 
-function quoteSystemdArg(value: string): string {
+function quoteSystemdArg(raw: string): string {
+  const value = raw.replaceAll("%", "%%");
   if (/^[a-zA-Z0-9_./:-]+$/.test(value)) return value;
   return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-}
-
-function quoteWindowsArg(value: string): string {
-  if (/^[a-zA-Z0-9_./:\\-]+$/.test(value)) return value;
-  return `"${value.replaceAll('"', '""')}"`;
 }
 
 /**
@@ -138,7 +102,7 @@ export function buildSchedulerArtifacts(
   paths: CliPaths,
   invocation?: SchedulerInvocation,
 ): SchedulerArtifact {
-  const resolved = invocation ?? resolveSchedulerInvocation();
+  const resolved = invocation ?? resolveSchedulerInvocation(paths);
 
   if (platform === "darwin") {
     const plistPath = path.join(paths.homeDir, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
@@ -179,12 +143,15 @@ ${argXml}
   }
 
   if (platform === "win32") {
-    const scriptPath = path.join(paths.dataDir, "quotanerf-sync.cmd");
-    const cmdLine = resolved.argv.map(quoteWindowsArg).join(" ");
-    const content = `@echo off\r\nset "PATH=${resolved.envPath}"\r\n${cmdLine}\r\n`;
+    // Task Scheduler limits /TR to 261 characters. Keep the arguments beside the GUI executable.
+    const executable = resolved.argv[0];
+    if (!executable) throw new Error("Missing Windows sync executable.");
     return {
       platform,
-      files: [{ path: scriptPath, content }],
+      files: [{
+        path: path.join(paths.dataDir, "quotanerf-sync.json"),
+        content: JSON.stringify({ configDir: paths.configDir, envPath: resolved.envPath }),
+      }],
       enableCommand: [
         "schtasks",
         "/Create",
@@ -195,9 +162,10 @@ ${argXml}
         "/TN",
         WINDOWS_TASK_NAME,
         "/TR",
-        scriptPath,
+        `"${executable}"`,
         "/F",
       ],
+      startCommand: ["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME],
       disableCommand: ["schtasks", "/Delete", "/TN", WINDOWS_TASK_NAME, "/F"],
     };
   }
@@ -220,7 +188,8 @@ ExecStart=${execStart}
 Description=Run QuotaNerf sync every 15 minutes
 
 [Timer]
-OnBootSec=2min
+AccuracySec=1s
+OnActiveSec=1s
 OnUnitActiveSec=15min
 Persistent=true
 
@@ -234,7 +203,8 @@ WantedBy=timers.target
       { path: servicePath, content: service },
       { path: timerPath, content: timer },
     ],
-    enableCommand: ["systemctl", "--user", "enable", "--now", `${SYSTEMD_UNIT}.timer`],
+    enableCommand: ["systemctl", "--user", "enable", `${SYSTEMD_UNIT}.timer`],
+    startCommand: ["systemctl", "--user", "restart", `${SYSTEMD_UNIT}.timer`],
     disableCommand: ["systemctl", "--user", "disable", "--now", `${SYSTEMD_UNIT}.timer`],
   };
 }
@@ -242,7 +212,34 @@ WantedBy=timers.target
 export function detectSchedulerPlatform(): SchedulerPlatform {
   if (process.platform === "darwin") return "darwin";
   if (process.platform === "win32") return "win32";
-  return "linux";
+  if (process.platform === "linux") return "linux";
+  throw new Error("Automatic checks require macOS, Windows, or Linux with systemd. Run npx quotanerf sync for a single check.");
+}
+
+export async function writeSchedulerFiles(
+  paths: CliPaths,
+  invocation: SchedulerInvocation,
+  artifact: SchedulerArtifact,
+): Promise<void> {
+  await mkdir(paths.dataDir, { recursive: true });
+  if (invocation.bundle) {
+    const { source, destination } = invocation.bundle;
+    if (!isReadableFile(source)) {
+      throw new Error(`QuotaNerf has no native runner for ${process.platform}/${process.arch}. Reinstall the CLI or run quotanerf sync manually.`);
+    }
+    const staging = destination + "." + randomUUID();
+    try {
+      await copyFile(source, staging);
+      await chmod(staging, 0o700);
+      await rename(staging, destination);
+    } finally {
+      await rm(staging, { force: true });
+    }
+  }
+  for (const file of artifact.files) {
+    await mkdir(path.dirname(file.path), { recursive: true });
+    await writeFile(file.path, file.content, "utf8");
+  }
 }
 
 export async function installScheduledRunner(
@@ -254,37 +251,71 @@ export async function installScheduledRunner(
   },
 ): Promise<{ readonly artifact: SchedulerArtifact; readonly activated: boolean }> {
   const platform = options?.platform ?? detectSchedulerPlatform();
-  const artifact = buildSchedulerArtifacts(platform, paths, options?.invocation);
+  const invocation = options?.invocation ?? resolveSchedulerInvocation(paths);
+  const artifact = buildSchedulerArtifacts(platform, paths, invocation);
 
   if (options?.dryRun === true) {
     return { artifact, activated: false };
   }
 
-  for (const file of artifact.files) {
-    await mkdir(path.dirname(file.path), { recursive: true });
-    await writeFile(file.path, file.content, "utf8");
-  }
+  await writeSchedulerFiles(paths, invocation, artifact);
 
   const [cmd, ...args] = artifact.enableCommand;
   if (cmd === undefined) return { artifact, activated: false };
 
   try {
-    await execFileAsync(cmd, args, { timeout: 5_000 });
+    if (platform === "linux") {
+      await execFileAsync("systemctl", ["--user", "daemon-reload"], { timeout: 5_000 });
+    }
+    await execFileAsync(cmd, args, { timeout: 10_000, windowsHide: true });
+    if (artifact.startCommand) {
+      const [start, ...startArgs] = artifact.startCommand;
+      await execFileAsync(start, startArgs, { timeout: 5_000, windowsHide: true });
+    }
+    if (platform === "darwin") {
+      await execFileAsync("launchctl", ["print", `gui/${process.getuid?.()}/${LAUNCHD_LABEL}`], { timeout: 5_000 });
+    }
+    if (platform === "linux") {
+      await execFileAsync("systemctl", ["--user", "is-active", `${SYSTEMD_UNIT}.timer`], { timeout: 5_000 });
+    }
+    if (platform === "win32") {
+      // The old batch file is no longer referenced, even if Windows still has it open.
+      await rm(path.join(paths.dataDir, "quotanerf-sync.cmd"), { force: true }).catch(() => {
+        process.emitWarning("The old QuotaNerf batch file could not be removed. It is no longer scheduled.");
+      });
+    }
     return { artifact, activated: true };
   } catch {
     return { artifact, activated: false };
   }
 }
 
+const schedulerInventory = {
+  darwin: [["list"], LAUNCHD_LABEL],
+  linux: [["--user", "list-unit-files", "--type=timer", "--no-legend"], `${SYSTEMD_UNIT}.timer`],
+  win32: [["/Query", "/FO", "CSV", "/NH"], WINDOWS_TASK_NAME],
+} as const;
+
 export async function uninstallScheduledRunner(
   paths: CliPaths,
-  platform?: SchedulerPlatform,
+  platform = detectSchedulerPlatform(),
+  registered = false,
 ): Promise<boolean> {
-  const resolved = platform ?? detectSchedulerPlatform();
-  const artifact = buildSchedulerArtifacts(resolved, paths);
+  // The OS may have accepted the job even if the activation check timed out.
+  const artifact = buildSchedulerArtifacts(platform, paths);
+  if (!registered && !artifact.files.some((file) => isReadableFile(file.path))) return false;
   const [cmd, ...args] = artifact.disableCommand;
   if (cmd !== undefined) {
-    await execFileAsync(cmd, args, { timeout: 5_000 }).catch(() => undefined);
+    try {
+      await execFileAsync(cmd, args, { timeout: 5_000, windowsHide: true });
+    } catch {
+      // Only treat an absent job as removed if the scheduler confirms it.
+      const [listArgs, name] = schedulerInventory[platform];
+      const listing = await execFileAsync(cmd, listArgs, { timeout: 5_000, windowsHide: true }).catch(() => null);
+      if (!listing || listing.stdout.includes(name)) {
+        throw new Error(`Couldn’t remove automatic checks with ${cmd}. Check your user session and retry npx quotanerf uninstall.`);
+      }
+    }
   }
   for (const file of artifact.files) {
     await rm(file.path, { force: true });

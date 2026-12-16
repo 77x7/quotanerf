@@ -4,5 +4,4 @@ export * from "./services/aggregator.ts";
 export * from "./router.ts";
 export * from "./adapters/sqlite.ts";
 export * from "./adapters/memory.ts";
-export * from "./adapters/github.ts";
 export * from "./seed.ts";

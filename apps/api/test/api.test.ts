@@ -1,3 +1,5 @@
+import { generateKeyPairSync } from "node:crypto";
+import { signReport } from "../../../packages/cli/src/client.ts";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,31 +7,30 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import { Effect, Layer, Option, Schema } from "effect";
 import {
-  canonicalCanaryMessage,
   DashboardSummaryResponse,
-  GitHubDevicePollResponse,
-  GitHubDeviceStartResponse,
   HeatmapResponse,
   IngestResponse,
   MethodologyResponse,
-  signCanaryMessage,
   SnapshotMetadata,
   TimeseriesResponse,
   type TelemetryPayload,
 } from "@quotanerf/shared";
 import {
-  ApiSecrets,
+  buildMethodologyDocument,
+  InMemoryRateLimiter,
   createSqliteBurstStore,
+  eligibleReports,
   getTimeseries,
   handleApiRequest,
   httpAlertWebhookLayer,
-  liveGitHubAuthLayer,
   memoryCacheLayer,
   memorySnapshotLayer,
   runHourlyAggregation,
   runNightlySnapshotExport,
   seedLocalDatabase,
 } from "../src/index.ts";
+import { bootstrapPrices } from "../src/services/catalog.ts";
+import { runMaintenance } from "../src/services/maintenance.ts";
 
 const activeServers: Array<Server> = [];
 const tempDirs: Array<string> = [];
@@ -47,11 +48,6 @@ afterEach(async () => {
   }
 });
 
-interface FakeGitHubState {
-  accountCreatedAt: string;
-  userId: number;
-}
-
 function extractPort(server: Server): number {
   const parsed = Schema.decodeUnknownOption(Schema.Struct({ port: Schema.Int }))(server.address());
   return Option.isSome(parsed) ? parsed.value.port : 0;
@@ -63,41 +59,6 @@ async function decodeResponse<S extends Schema.Top & { readonly DecodingServices
 ): Promise<S["Type"]> {
   const text = await res.text();
   return Schema.decodeUnknownSync(Schema.fromJsonString(schema))(text);
-}
-
-async function startLocalGitHubOAuthServer(state: FakeGitHubState): Promise<string> {
-  const server = createServer((req, res) => {
-    const url = req.url ?? "/";
-    if (req.method === "POST" && url === "/login/device/code") {
-      res.setHeader("content-type", "application/json");
-      res.end(
-        JSON.stringify({
-          device_code: "dev_code_123",
-          user_code: "ABCD-EFGH",
-          verification_uri: "https://github.com/login/device",
-          expires_in: 900,
-          interval: 5,
-        }),
-      );
-      return;
-    }
-    if (req.method === "POST" && url === "/login/oauth/access_token") {
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ access_token: "gho_test_token_xyz" }));
-      return;
-    }
-    if (req.method === "GET" && url === "/user") {
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ id: state.userId, created_at: state.accountCreatedAt }));
-      return;
-    }
-    res.statusCode = 404;
-    res.end();
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  activeServers.push(server);
-  return `http://127.0.0.1:${extractPort(server)}`;
 }
 
 function makeBurstPayload(overrides?: Partial<TelemetryPayload>): TelemetryPayload {
@@ -131,75 +92,53 @@ const SnapshotsListSchema = Schema.Struct({
 
 
 describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
-  it("enforces GitHub account age >= 30d, Sybil 1-vote/hr cap, overlap filtering, strict allowlist, and signed canary ingestion", async () => {
-    const ghState: FakeGitHubState = {
-      accountCreatedAt: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString(),
-      userId: 99001,
-    };
-    const ghBase = await startLocalGitHubOAuthServer(ghState);
+  it("quarantines synchronized copies without suppressing unrelated installations", () => {
+    const report = (id: string, day: number, input: number) => ({
+      ...makeBurstPayload(), id: id+day, contributor_hash:id, status:"accepted" as const,
+      delta_input_tokens:input, delta_cache_write_tokens:0,
+      received_at: new Date(Date.UTC(2026, 11, day)).toISOString(),
+    });
+    const rows = [
+      report("a",10,50_000),report("b",10,50_000),report("c",10,70_000),
+      report("a",12,51_000),report("b",12,51_000),report("c",12,72_000),report("new",12,60_000),
+    ];
+    expect(eligibleReports(rows,"2026-12-13T00:00:00Z").map(row => row.id)).toEqual(["c10","c12","new12"]);
+  });
+
+  it("enforces signed reports, Sybil 1-vote/hr cap, overlap filtering, strict allowlist, and immediate 1-person summaries", async () => {
     const sqlite = createSqliteBurstStore(":memory:");
 
     try {
-      const secretsLayer = Layer.succeed(ApiSecrets, {
-        githubTokenSalt: "unit-test-salt",
-        canarySigningSecret: "unit-test-canary-secret",
-        minGitHubAccountAgeDays: 30,
-      });
       const appLayer = Layer.mergeAll(
         sqlite.layer,
         memoryCacheLayer(),
         memorySnapshotLayer(),
         httpAlertWebhookLayer(undefined),
-        secretsLayer,
-        liveGitHubAuthLayer({
-          clientId: "test-gh-client",
-          oauthBase: ghBase,
-          apiBase: ghBase,
-        }).pipe(Layer.provide(Layer.mergeAll(sqlite.layer, secretsLayer))),
       );
 
       const call = (req: Request) => Effect.runPromise(handleApiRequest(req).pipe(Effect.provide(appLayer)));
 
-      // 1. Device flow start
-      const startRes = await call(new Request("http://local/api/v1/auth/github/device", { method: "POST" }));
-      expect(startRes.status).toBe(200);
-      const startJson = await decodeResponse(startRes, GitHubDeviceStartResponse);
-      expect(startJson.user_code).toBe("ABCD-EFGH");
+      for (const chart of ["timeseries", "heatmap"]) {
+        const mismatch = await call(new Request(
+          `http://local/api/v1/dashboard/${chart}?provider=codex&plan_tier=claude_max_200`,
+        ));
+        expect(mismatch.status).toBe(400);
+        expect(await mismatch.json()).toMatchObject({ error: "invalid_query" });
+      }
+      const signingKey = generateKeyPairSync("ed25519").privateKey.export({format: "der",type:"pkcs8"}).toString("hex");
+      const signed = ({body}: {body: string}, now = Date.now()) => new Request("http://local/api/v1/ingest", {
+        method:"POST", headers:{authorization:signReport(signingKey,body,now)}, body,
+      });
+      const body = JSON.stringify({bursts:[makeBurstPayload()]});
+      expect((await call(signed({body}, 1_700_000_000_000))).status).toBe(401);
+      const altered = new Request(signed({body}), {method:"POST", body:body+" "});
+      expect((await call(altered)).status).toBe(401);
+      const authLimiter = new InMemoryRateLimiter(0, 10_000);
+      expect((await Effect.runPromise(handleApiRequest(signed({body}), {authLimiter}).pipe(Effect.provide(appLayer)))).status).toBe(429);
 
-      // 2. Young GitHub account (5d old) is denied for Sybil protection
-      const youngRes = await call(
-        new Request("http://local/api/v1/auth/github/poll", {
-          method: "POST",
-          body: JSON.stringify({ device_code: startJson.device_code }),
-        }),
-      );
-      const youngJson = await decodeResponse(youngRes, GitHubDevicePollResponse);
-      expect(youngJson.status).toBe("denied");
-      expect(youngJson.contributor_token).toBeUndefined();
-
-      // 3. Aged GitHub account (400d old) receives opaque contributor token; DB stores only salted hash
-      ghState.accountCreatedAt = new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString();
-      const agedRes = await call(
-        new Request("http://local/api/v1/auth/github/poll", {
-          method: "POST",
-          body: JSON.stringify({ device_code: startJson.device_code }),
-        }),
-      );
-      const agedJson = await decodeResponse(agedRes, GitHubDevicePollResponse);
-      expect(agedJson.status).toBe("authorized");
-      expect(agedJson.contributor_token).toMatch(/^qn_/);
-      const token = agedJson.contributor_token ?? "";
-
-      // Verify raw GitHub numeric userId and plaintext token are never persisted in SQLite
-      const dbContribRows = sqlite.db.prepare("SELECT * FROM contributors").all();
-      expect(JSON.stringify(dbContribRows)).not.toContain("99001");
-      expect(JSON.stringify(dbContribRows)).not.toContain(token);
-
-      // 4. Reject excess keys (prompt/hostname) at /api/v1/ingest with HTTP 400
+      // Reject excess keys (prompt/hostname) at /api/v1/ingest with HTTP 400
       const taintedRes = await call(
-        new Request("http://local/api/v1/ingest", {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
+        signed({
           body: JSON.stringify({
             bursts: [{ ...makeBurstPayload(), prompt: "secret prompt", hostname: "macbook" }],
           }),
@@ -209,9 +148,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
 
       // 5. Submit valid burst + duplicate same-hour Sybil vote + cross-machine overlap + zero-token diagnostic
       const ingestRes = await call(
-        new Request("http://local/api/v1/ingest", {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
+        signed({
           body: JSON.stringify({
             bursts: [
               makeBurstPayload(),
@@ -248,119 +185,24 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       expect(ingestJson.outcomes[2]?.status).toBe("overlap_excluded");
       expect(ingestJson.outcomes[3]?.status).toBe("web_bleed_diagnostic");
 
-      // 6. Signed Canary ingestion (rejects invalid signature, accepts valid HMAC-SHA256)
-      const nowIso = new Date().toISOString().replace(".000Z", "Z");
-      const canaryPayload = makeBurstPayload({
-        bucket_utc: nowIso.slice(0, 13) + ":00:00Z",
-        start_ts: nowIso,
-        end_ts: nowIso,
-      });
-      const nonce = "abcdef0123456789abcdef0123456789";
-      const msg = canonicalCanaryMessage(
-        nowIso,
-        nonce,
-        "deterministic-ts-refactor-v1",
-        "cold",
-        canaryPayload,
-      );
-      const validSig = await signCanaryMessage("unit-test-canary-secret", msg);
+      sqlite.db.prepare("UPDATE raw_bursts SET received_at = ?").run(new Date(Date.now() - 60_000).toISOString());
+      const dashboard = await decodeResponse(await call(new Request("http://local/api/v1/dashboard/summary")), DashboardSummaryResponse);
+      expect(dashboard.activity_24h).toMatchObject([{ provider: "codex", received: 4, quota_only: 1 }]);
+      expect(dashboard.summaries).toHaveLength(1);
+      expect(dashboard.summaries[0]?.unique_contributors_7d).toBe(1);
+      expect(dashboard.summaries[0]?.latest_community_q25_usd).not.toBeNull();
 
-      const badCanary = await call(
-        new Request("http://local/api/v1/canary/ingest", {
-          method: "POST",
-          body: JSON.stringify({
-            payload: canaryPayload,
-            prompt_id: "deterministic-ts-refactor-v1",
-            cache_state: "cold",
-            signed_at: nowIso,
-            nonce,
-            signature: "0".repeat(64),
-          }),
-        }),
-      );
-      expect(badCanary.status).toBe(403);
+      const countReports = () => sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts").get();
+      const beforeRetry = countReports();
+      const retry = await call(signed({
+        body: JSON.stringify({ bursts: [makeBurstPayload()] }),
+      }));
+      expect(await decodeResponse(retry, IngestResponse)).toMatchObject({ accepted: 1, excluded: 0 });
+      expect(countReports()).toEqual(beforeRetry);
 
-      const goodCanary = await call(
-        new Request("http://local/api/v1/canary/ingest", {
-          method: "POST",
-          body: JSON.stringify({
-            payload: canaryPayload,
-            prompt_id: "deterministic-ts-refactor-v1",
-            cache_state: "cold",
-            signed_at: nowIso,
-            nonce,
-            signature: validSig,
-          }),
-        }),
-      );
-      expect(goodCanary.status).toBe(200);
-      const goodCanaryJson = await decodeResponse(goodCanary, IngestResponse);
-      expect(goodCanaryJson.accepted).toBe(1);
-
-      // Replaying the same signed Canary nonce must be rejected with HTTP 403
-      const replayedCanary = await call(
-        new Request("http://local/api/v1/canary/ingest", {
-          method: "POST",
-          body: JSON.stringify({
-            payload: canaryPayload,
-            prompt_id: "deterministic-ts-refactor-v1",
-            cache_state: "cold",
-            signed_at: nowIso,
-            nonce,
-            signature: validSig,
-          }),
-        }),
-      );
-      expect(replayedCanary.status).toBe(403);
-
-      // Signed Canary payload with delta_cache_write_tokens must verify cleanly after Schema decode
-      const cwPayload = makeBurstPayload({
-        provider: "claude",
-        plan_tier: "claude_max_200",
-        model: "claude-sonnet-4-6",
-        bucket_utc: nowIso.slice(0, 13) + ":00:00Z",
-        start_ts: nowIso,
-        end_ts: nowIso,
-        delta_cache_write_tokens: 12_500,
-      });
-      const cwNonce = "fedcba9876543210fedcba9876543210";
-      const cwSig = await signCanaryMessage(
-        "unit-test-canary-secret",
-        canonicalCanaryMessage(nowIso, cwNonce, "deterministic-ts-refactor-v1", "warm", cwPayload),
-      );
-      const cwCanaryRes = await call(
-        new Request("http://local/api/v1/canary/ingest", {
-          method: "POST",
-          body: JSON.stringify({
-            payload: cwPayload,
-            prompt_id: "deterministic-ts-refactor-v1",
-            cache_state: "warm",
-            signed_at: nowIso,
-            nonce: cwNonce,
-            signature: cwSig,
-          }),
-        }),
-      );
-      expect(cwCanaryRes.status).toBe(200);
-
-      // Multi-machine contributor auth: authorizing a second device preserves the first device token
-      const secondDeviceRes = await call(
-        new Request("http://local/api/v1/auth/github/poll", {
-          method: "POST",
-          body: JSON.stringify({ device_code: startJson.device_code }),
-        }),
-      );
-      const secondDeviceJson = await decodeResponse(secondDeviceRes, GitHubDevicePollResponse);
-      expect(secondDeviceJson.status).toBe("authorized");
-      const token2 = secondDeviceJson.contributor_token ?? "";
-      expect(token2).not.toBe(token);
-
-      // Both tokens remain valid and share the same contributor identity (concurrent same-hour cap = 1 accepted)
       const [concA, concB] = await Promise.all([
         call(
-          new Request("http://local/api/v1/ingest", {
-            method: "POST",
-            headers: { authorization: "Bearer " + token },
+          signed({
             body: JSON.stringify({
               bursts: [
                 makeBurstPayload({
@@ -373,9 +215,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
           }),
         ),
         call(
-          new Request("http://local/api/v1/ingest", {
-            method: "POST",
-            headers: { authorization: "Bearer " + token2 },
+          signed({
             body: JSON.stringify({
               bursts: [
                 makeBurstPayload({
@@ -397,9 +237,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
 
       // Forged bucket_utc that does not match end_ts UTC hour is excluded
       const forgedBucketRes = await call(
-        new Request("http://local/api/v1/ingest", {
-          method: "POST",
-          headers: { authorization: "Bearer " + token },
+        signed({
           body: JSON.stringify({
             bursts: [
               makeBurstPayload({
@@ -452,7 +290,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       const redirectedIngest = await Effect.runPromise(
         uploadBursts({
           apiBaseUrl: redirectBase,
-          contributorToken: token,
+          signingKey,
           payloads: [
             makeBurstPayload({
               bucket_utc: "2026-12-15T16:00:00Z",
@@ -469,23 +307,144 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
     }
   });
 
-  it("runs full hourly Cron aggregation, detects canary-confirmed silent nerf, and exports anonymized R2 JSON/CSV snapshots", async () => {
+  it("sends a single private digest on new exceptions and retries failed delivery", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    const messages: string[] = [];
+    let price = 1;
+    let indexPrice = 1;
+    let unavailable = false;
+    let indexDown = false;
+    let rejectDelivery = false;
+    const server = createServer(async (req, res) => {
+      if (req.method === "POST") {
+        let body = "";
+        for await (const chunk of req) body += String(chunk);
+        if (!rejectDelivery) messages.push(body);
+        res.writeHead(rejectDelivery ? 503 : 204).end();
+        return;
+      }
+      if (unavailable && req.url === "/claude") {
+        res.end("<table><tr><th>Name</th><th>Input</th><th>Output</th><th>5m writes</th><th>1h writes</th><th>Hits and refreshes</th></tr>" +
+          "<tr><td>Claude Test 5.1 (long context)</td><td>$1</td><td>$5</td><td>$1.25</td><td>$2</td><td>$0.10</td></tr></table>");
+        return;
+      }
+      if (req.url === "/index" && indexDown) {
+        res.writeHead(503).end();
+        return;
+      }
+      if (req.url === "/index") {
+        const vendor = (id: string, input: number, write?: number) => ({
+          models: { [id]: { id, cost: { input, output: 5, cache_read: 0.1, cache_write: write } } },
+        });
+        res.end(JSON.stringify({
+          openai: vendor("gpt-5.3-codex-preview", indexPrice, 1.25),
+          anthropic: vendor("claude-test-5-1", 1, 1.25),
+          google: vendor("gemini-test", 1),
+        }));
+        return;
+      }
+      const row = (...cells: string[]) => "<tr>" + cells.map(c => `<td>${c}</td>`).join("") + "</tr>";
+      if (req.url === "/gemini") {
+        res.end("## Gemini Test {#gemini-test}\n`gemini-test`\nStandard\n<table>" +
+          row("Feature", "Free Tier", "Paid Tier, per 1M tokens in USD") +
+          row("Input price", "-", "$1") + row("Output price (including thinking tokens)", "-", "$5") +
+          row("Context caching price", "-", "$0.10") + "</table>");
+        return;
+      }
+      if (req.url === "/claude") {
+        res.end("<table>" + row("Name", "Input", "Output", "5m writes", "1h writes", "Hits and refreshes") +
+          row("Claude Test 5.1", "$1 / MTok", "$5 / MTok", "$1.25 / MTok", "$2 / MTok", "$0.10 / MTok") + "</table>");
+        return;
+      }
+      res.end('<div data-value="standard"><div class="hidden">Standard</div><table>' +
+        row("Model", "Input", "Output", "Cached input", "30m write", "12h write") +
+        row("gpt-5.3-codex-preview", "$" + price, "$5", "$0.10", "$1.25", "$2") + "</table></div>");
+    });
+    activeServers.push(server);
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${extractPort(server)}`;
+    const pages = { index: base + "/index", codex: base + "/codex", claude: base + "/claude", antigravity: base + "/gemini" };
+    const layer = Layer.mergeAll(sqlite.layer, memoryCacheLayer());
+    const check = (day: number) => Effect.runPromise(
+      runMaintenance(Date.UTC(2026, 11, day, 2, 30), base + "/digest", pages).pipe(Effect.provide(layer)),
+    );
+    try {
+      const insert = sqlite.db.prepare(`INSERT INTO raw_bursts
+        (id, contributor_hash, machine_id, status, provider, plan_tier, model, reasoning_effort,
+         cli_version, window_type, window_resets_at_bucket, bucket_utc, start_ts, end_ts, delta_pct,
+         delta_input_tokens, delta_cached_tokens, delta_output_tokens, delta_reasoning_tokens, turns, received_at)
+        VALUES (?, ?, 'private-machine', 'accepted', 'codex', 'pro_200', ?, 'high',
+                '1.0.0', '5h', ?, ?, ?, ?, 5, 1000, 0, 100, 0, 1, ?)`);
+      for (let day = 1; day <= 8; day++) {
+        const ts = new Date(Date.UTC(2026, 11, day)).toISOString();
+        for (let i = 0; i < (day === 8 ? 10 : 40); i++) {
+          const model = day < 8 ? "gpt-5.3-codex" : i < 5 ? "unknown" : "gpt-5.3-codex-preview";
+          insert.run(`${day}-${i}`, `private-user-${i}`, model, ts, ts, ts, new Date(Date.parse(ts)+i*1000).toISOString(), new Date(Date.parse(ts)+i*60000).toISOString());
+        }
+      }
+      const bootstrap = () => Effect.runPromise(bootstrapPrices("2026-12-08T01:00:00.000Z", pages).pipe(Effect.provide(layer)));
+      unavailable = true;
+      const partial = await bootstrap();
+      expect([...partial.latest.keys()]).toEqual(["codex:gpt-5.3-codex-preview", "antigravity:gemini-test"]);
+      unavailable = false;
+      expect(sqlite.db.prepare("SELECT count(*) AS n FROM price_revisions").get()).toEqual({ n: 1 });
+      await check(8);
+      expect(messages).toHaveLength(0);
+      const catalog = () => Effect.runPromise(buildMethodologyDocument().pipe(Effect.provide(layer)));
+      const initial = await catalog();
+      expect(initial.last_verified_prices?.map(p => p.model)).toEqual([
+        "gpt-5.3-codex-preview", "gemini-test", "claude-test-5-1",
+      ]);
+      const trend = await Effect.runPromise(getTimeseries({
+        provider: "codex", planTier: "pro_200", windowType: "5h", range: "7d",
+        nowIso: "2026-12-09T01:00:00Z",
+      }).pipe(Effect.provide(layer)));
+      expect(trend.points.at(-1)?.unique_contributors).toBe(5);
+      price = 2;
+      unavailable = true;
+      rejectDelivery = true;
+      await expect(check(9)).rejects.toThrow("503");
+      rejectDelivery = false;
+      await check(9);
+      await check(9);
+      expect(await catalog()).toEqual(initial);
+      indexPrice = 2;
+      await check(10);
+      const updated = await catalog();
+      expect(updated.pricing_table).toEqual(initial.pricing_table);
+      expect(updated.pricing_version).toBe(initial.pricing_version);
+      expect(updated.last_verified_prices?.find(p => p.provider === "codex")?.inputPer1M).toBe(2);
+      expect(messages).toHaveLength(1);
+      const digest = messages[0]!;
+      expect(digest).toContain("10 reports yesterday");
+      expect(digest).toContain("claude · no reports yesterday");
+      expect(digest).toContain("5 lack model IDs");
+      expect(digest).not.toContain("Review unpriced model");
+      expect(digest).toContain("Couldn’t verify standard prices");
+      expect(digest).not.toContain("private-");
+      unavailable = false;
+      await check(11);
+      expect(messages).toHaveLength(1);
+      unavailable = true;
+      await check(12);
+      expect(messages).toHaveLength(2);
+      indexDown = true;
+      await check(13);
+      expect(messages[2]).toContain("Couldn’t read Models.dev");
+      expect(await catalog()).toEqual(updated);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("runs full hourly Cron aggregation, detects community-quorum silent nerf, and exports anonymized R2 JSON/CSV snapshots", async () => {
     const sqlite = createSqliteBurstStore(":memory:");
     try {
-      const secretsLayer = Layer.succeed(ApiSecrets, {
-        githubTokenSalt: "salt",
-        canarySigningSecret: "secret",
-        minGitHubAccountAgeDays: 30,
-      });
       const appLayer = Layer.mergeAll(
         sqlite.layer,
         memoryCacheLayer(),
         memorySnapshotLayer(),
         httpAlertWebhookLayer(undefined),
-        secretsLayer,
-        liveGitHubAuthLayer({ clientId: undefined }).pipe(
-          Layer.provide(Layer.mergeAll(sqlite.layer, secretsLayer)),
-        ),
       );
 
       const nowIso = "2026-12-15T16:00:00Z";
@@ -499,6 +458,13 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
 
       const call = (req: Request) => Effect.runPromise(handleApiRequest(req).pipe(Effect.provide(appLayer)));
 
+      const health = await call(new Request("http://local/api/v1/report-health"));
+      expect(health.status).toBe(200);
+      const activity = await health.json();
+      expect(activity).toMatchObject({ window_hours: 24, providers: {
+        claude: expect.any(String), codex: expect.any(String), antigravity: expect.any(String),
+      } });
+      expect(JSON.stringify(activity)).not.toContain("machine_id");
       const sumRes = await call(new Request("http://local/api/v1/dashboard/summary"));
       expect(sumRes.status).toBe(200);
       const sumJson = await decodeResponse(sumRes, DashboardSummaryResponse);
@@ -506,7 +472,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       const claudeAlert = sumJson.active_alerts.find(
         (a) => a.provider === "claude" && a.plan_tier === "claude_max_200",
       );
-      expect(claudeAlert?.severity).toBe("canary_confirmed");
+      expect(claudeAlert?.severity).toBe("community_quorum");
 
       const tsRes = await call(
         new Request(
@@ -520,6 +486,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       expect(tsJson.verbosity.length).toBeGreaterThan(0);
 
       // Uncached 90d cache-miss timeseries at the same timestamp must report identical 7d baseline and 6h current betas
+      sqlite.db.exec("UPDATE hourly_aggregates SET pricing_version = 'old' WHERE provider = 'claude'");
       const ts90AtSameTime = await Effect.runPromise(
         getTimeseries({
           provider: "claude",
@@ -529,6 +496,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
           nowIso,
         }).pipe(Effect.provide(appLayer)),
       );
+      expect(ts90AtSameTime.points).toEqual(tsJson.points);
       expect(ts90AtSameTime.beta_baseline_7d).toEqual(tsJson.beta_baseline_7d);
       expect(ts90AtSameTime.beta_current).toEqual(tsJson.beta_current);
 
@@ -576,6 +544,13 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       const methJson = await decodeResponse(methRes, MethodologyResponse);
       expect(methJson.pricing_version).toBe("2026-12-15-frozen-v1");
       expect(methJson.quorum.community_min_contributors).toBe(25);
+
+      // A suffix must not inherit the price of an existing model, even on signed runs.
+      sqlite.db.exec("UPDATE raw_bursts SET model = model || '-preview' WHERE provider = 'claude'");
+      const repriced = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      expect(repriced.summaryPayload.active_alerts.some(a => a.provider === "claude")).toBe(false);
+      expect(repriced.summaryPayload.summaries.some(s => s.provider === "claude")).toBe(false);
+      expect(repriced.summaryPayload.summaries.some(s => s.provider === "codex")).toBe(true);
     } finally {
       sqlite.close();
     }

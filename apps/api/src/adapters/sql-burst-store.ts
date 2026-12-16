@@ -4,6 +4,7 @@ import {
   NerfAlert,
   PlanTier,
   Provider,
+  ProviderActivity,
   ReasoningEffort,
   SnapshotMetadata,
   StoredBurst,
@@ -13,8 +14,6 @@ import {
   StorageError,
   type BurstQuerySlice,
   type BurstStoreInterface,
-  type ContributorRecord,
-  type HourlyAggregateRow,
 } from "../services/storage.ts";
 
 export type SqlPrimitive = string | number | null;
@@ -51,13 +50,6 @@ export function decodeSqlRows<T>(
   return out;
 }
 
-const ContributorRowSchema = Schema.Struct({
-  contributor_hash: Schema.String,
-  token_hash: Schema.String,
-  account_age_days: Schema.Int,
-  created_at: Schema.String,
-});
-
 const ExistingIntervalRowSchema = Schema.Struct({
   machine_id: Schema.String,
   window_resets_at_bucket: Schema.String,
@@ -71,7 +63,6 @@ const RawBurstRowSchema = Schema.Struct({
   id: Schema.String,
   contributor_hash: Schema.String,
   machine_id: Schema.String,
-  is_canary: Schema.Int,
   status: BurstStatus,
   schema_version: Schema.Literal(1),
   provider: Provider,
@@ -99,8 +90,6 @@ const HourlyAggregateRowSchema = Schema.Struct({
   plan_tier: PlanTier,
   window_type: WindowType,
   bucket_utc: Schema.String,
-  canary_usd: Schema.NullOr(Schema.Finite),
-  canary_runs: Schema.Int,
   community_q20_usd: Schema.NullOr(Schema.Finite),
   community_q25_usd: Schema.NullOr(Schema.Finite),
   community_q30_usd: Schema.NullOr(Schema.Finite),
@@ -119,34 +108,35 @@ const HourlyAggregateRowSchema = Schema.Struct({
 
 export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
   return {
-    upsertContributor: (record: ContributorRecord) =>
-      Effect.gen(function* () {
-        yield* sql.run(
-          `INSERT INTO contributors (contributor_hash, account_age_days, created_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(contributor_hash) DO UPDATE SET
-             account_age_days = excluded.account_age_days`,
-          [record.contributor_hash, record.account_age_days, record.created_at],
-        );
-        // Append device token without revoking tokens belonging to other machines of the same GitHub account.
-        yield* sql.run(
-          `INSERT OR IGNORE INTO contributor_tokens (token_hash, contributor_hash, created_at)
-           VALUES (?, ?, ?)`,
-          [record.token_hash, record.contributor_hash, record.created_at],
-        );
-      }),
+    priceRevisions: () => sql.all(
+      "SELECT day, rates FROM price_revisions ORDER BY day", [],
+      Schema.Struct({ day: Schema.String, rates: Schema.String }),
+    ),
+    addPriceRevision: (day, rates) => sql.run(
+      "INSERT INTO price_revisions (day, rates) VALUES (?, ?) ON CONFLICT(day) DO NOTHING",
+      [day, rates],
+    ).pipe(Effect.asVoid),
 
-    findContributorByTokenHash: (tokenHash: string) =>
-      sql.first(
-        `SELECT c.contributor_hash, t.token_hash, c.account_age_days, c.created_at
-         FROM contributor_tokens t
-         JOIN contributors c ON c.contributor_hash = t.contributor_hash
-         WHERE t.token_hash = ?
-         LIMIT 1`,
-        [tokenHash],
-        ContributorRowSchema,
-      ),
+    providerActivity: (since, until) => sql.all(
+      `SELECT provider, MAX(end_ts) AS latest, COUNT(*) AS received,
+              SUM(status = 'web_bleed_diagnostic') AS quota_only, SUM(status = 'accepted' AND end_ts >= ?) AS accepted
+       FROM raw_bursts WHERE is_canary = 0 AND received_at >= ? AND received_at < ? AND end_ts <= ?
+       GROUP BY provider`,
+      [since, since, until, until],
+      ProviderActivity,
+    ),
 
+    dailyReportCounts: (since, until) => sql.all(
+      `SELECT substr(received_at, 1, 10) AS day, provider, model, SUM(is_canary = 0) AS reports,
+              SUM(is_canary = 0 AND status = 'monotonicity_rejected') AS rejected
+       FROM raw_bursts
+       WHERE received_at >= ? AND received_at < ?
+       GROUP BY day, provider, model ORDER BY day, provider, model`,
+      [since, until],
+      Schema.Struct({ day: Schema.String, provider: Provider, model: Schema.String, reports: Schema.Int, rejected: Schema.Int }),
+    ),
+
+    hasReporter: hash => sql.exists("SELECT 1 FROM raw_bursts WHERE contributor_hash = ? LIMIT 1", [hash]),
     hasAcceptedVoteInHour: (params) =>
       sql.exists(
         `SELECT id FROM raw_bursts
@@ -180,7 +170,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
         ExistingIntervalRowSchema,
       ),
 
-    insertBurst: (burst: StoredBurst, options?: { readonly canaryNonce?: string }) =>
+    insertBurst: (burst: StoredBurst) =>
       Effect.gen(function* () {
         const insertSql = `INSERT OR IGNORE INTO raw_bursts (
            id, contributor_hash, machine_id, is_canary, canary_nonce, status, schema_version,
@@ -188,13 +178,11 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
            window_resets_at_bucket, bucket_utc, start_ts, end_ts,
            delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
            delta_output_tokens, delta_reasoning_tokens, turns, received_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-        const makeBinds = (status: StoredBurst["status"], nonce: string | null): ReadonlyArray<SqlPrimitive> => [
+         ) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+        const makeBinds = (status: StoredBurst["status"]): ReadonlyArray<SqlPrimitive> => [
           burst.id,
           burst.contributor_hash,
           burst.machine_id,
-          burst.is_canary ? 1 : 0,
-          nonce,
           status,
           burst.schema_version,
           burst.provider,
@@ -217,23 +205,21 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
           burst.received_at,
         ];
 
-        const nonce = options?.canaryNonce ?? null;
-        const changes = yield* sql.run(insertSql, makeBinds(burst.status, nonce));
-        if (changes > 0) return "inserted";
+        const changes = yield* sql.run(insertSql, makeBinds(burst.status));
+        if (changes > 0) return { kind: "inserted" } as const;
 
-        if (nonce !== null) {
-          return "canary_nonce_conflict";
-        }
-        if (!burst.is_canary && burst.status === "accepted") {
+        const previous = yield* sql.first("SELECT status FROM raw_bursts WHERE id = ?", [burst.id], Schema.Struct({ status: BurstStatus }));
+        if (previous) return { kind: "replayed", previousStatus: previous.status } as const;
+        if (burst.status === "accepted") {
           // Concurrent request won the atomic hourly vote slot; persist this burst as excluded.
-          yield* sql.run(insertSql, makeBinds("outlier_excluded", null));
-          return "hourly_vote_conflict";
+          yield* sql.run(insertSql, makeBinds("outlier_excluded"));
+          return { kind: "hourly_vote_conflict" } as const;
         }
-        return "inserted";
+        return { kind: "inserted" } as const;
       }),
 
     queryBursts: (slice: BurstQuerySlice) => {
-      const clauses: Array<string> = [];
+      const clauses: Array<string> = ["is_canary = 0"];
       const binds: Array<SqlPrimitive> = [];
       if (slice.provider !== undefined) {
         clauses.push("provider = ?");
@@ -255,28 +241,52 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
         clauses.push("bucket_utc <= ?");
         binds.push(slice.until_bucket_utc);
       }
-      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-      return sql
-        .all(
-          `SELECT * FROM raw_bursts ${where} ORDER BY bucket_utc ASC, start_ts ASC`,
-          binds,
-          RawBurstRowSchema,
-        )
-        .pipe(Effect.map((rows) => rows.map((r): StoredBurst => ({ ...r, is_canary: r.is_canary === 1 }))));
+      const where = `WHERE ${clauses.join(" AND ")}`;
+      return sql.all(
+        `SELECT id, contributor_hash, machine_id, status, schema_version,
+                provider, plan_tier, model, reasoning_effort, cli_version, window_type,
+                window_resets_at_bucket, bucket_utc, start_ts, end_ts,
+                delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
+                delta_output_tokens, delta_reasoning_tokens, turns, received_at
+         FROM raw_bursts ${where} ORDER BY bucket_utc ASC, start_ts ASC`,
+        binds,
+        RawBurstRowSchema,
+      );
     },
 
-    upsertHourlyAggregate: (row: HourlyAggregateRow) =>
+    upsertHourlyAggregates: (rows, pricingVersion) =>
       sql.run(
         `INSERT INTO hourly_aggregates (
            provider, plan_tier, window_type, bucket_utc,
            canary_usd, canary_runs, community_q20_usd, community_q25_usd,
            community_q30_usd, community_q50_usd, ci95_low_usd, ci95_high_usd,
            iqr_p25_usd, iqr_p75_usd, unique_contributors, burst_count,
-           median_output_per_turn, median_reasoning_per_turn, beta_q25_json, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           median_output_per_turn, median_reasoning_per_turn, beta_q25_json, updated_at, pricing_version
+         ) SELECT
+           json_extract(value, '$.provider'),
+           json_extract(value, '$.plan_tier'),
+           json_extract(value, '$.window_type'),
+           json_extract(value, '$.bucket_utc'),
+           NULL,
+           0,
+           json_extract(value, '$.community_q20_usd'),
+           json_extract(value, '$.community_q25_usd'),
+           json_extract(value, '$.community_q30_usd'),
+           json_extract(value, '$.community_q50_usd'),
+           json_extract(value, '$.ci95_low_usd'),
+           json_extract(value, '$.ci95_high_usd'),
+           json_extract(value, '$.iqr_p25_usd'),
+           json_extract(value, '$.iqr_p75_usd'),
+           json_extract(value, '$.unique_contributors'),
+           json_extract(value, '$.burst_count'),
+           json_extract(value, '$.median_output_per_turn'),
+           json_extract(value, '$.median_reasoning_per_turn'),
+           json_extract(value, '$.beta_q25_json'),
+           json_extract(value, '$.updated_at'), ?
+         FROM json_each(?) WHERE true
          ON CONFLICT(provider, plan_tier, window_type, bucket_utc) DO UPDATE SET
-           canary_usd = excluded.canary_usd,
-           canary_runs = excluded.canary_runs,
+           canary_usd = NULL,
+           canary_runs = 0,
            community_q20_usd = excluded.community_q20_usd,
            community_q25_usd = excluded.community_q25_usd,
            community_q30_usd = excluded.community_q30_usd,
@@ -289,38 +299,23 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
            burst_count = excluded.burst_count,
            median_output_per_turn = excluded.median_output_per_turn,
            median_reasoning_per_turn = excluded.median_reasoning_per_turn,
+           pricing_version = excluded.pricing_version,
            beta_q25_json = excluded.beta_q25_json,
            updated_at = excluded.updated_at`,
-        [
-          row.provider,
-          row.plan_tier,
-          row.window_type,
-          row.bucket_utc,
-          row.canary_usd,
-          row.canary_runs,
-          row.community_q20_usd,
-          row.community_q25_usd,
-          row.community_q30_usd,
-          row.community_q50_usd,
-          row.ci95_low_usd,
-          row.ci95_high_usd,
-          row.iqr_p25_usd,
-          row.iqr_p75_usd,
-          row.unique_contributors,
-          row.burst_count,
-          row.median_output_per_turn,
-          row.median_reasoning_per_turn,
-          row.beta_q25_json,
-          row.updated_at,
-        ],
+        [pricingVersion, JSON.stringify(rows)],
       ).pipe(Effect.asVoid),
 
     queryHourlyAggregates: (params) =>
       sql.all(
-        `SELECT * FROM hourly_aggregates
-         WHERE provider = ? AND plan_tier = ? AND window_type = ? AND bucket_utc >= ?
+        `SELECT provider, plan_tier, window_type, bucket_utc,
+                community_q20_usd, community_q25_usd, community_q30_usd, community_q50_usd,
+                ci95_low_usd, ci95_high_usd, iqr_p25_usd, iqr_p75_usd,
+                unique_contributors, burst_count, median_output_per_turn,
+                median_reasoning_per_turn, beta_q25_json, updated_at
+         FROM hourly_aggregates
+         WHERE provider = ? AND plan_tier = ? AND window_type = ? AND bucket_utc >= ? AND pricing_version = ?
          ORDER BY bucket_utc ASC`,
-        [params.provider, params.planTier, params.windowType, params.sinceBucketUtc],
+        [params.provider, params.planTier, params.windowType, params.sinceBucketUtc, params.pricingVersion],
         HourlyAggregateRowSchema,
       ),
 
@@ -334,13 +329,13 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
              canary_baseline_usd, canary_current_usd, canary_change_pct,
              shifted_contributors, total_contributors, matched_delta_pct,
              summary, webhook_dispatched_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              severity = excluded.severity,
              current_6h_usd = excluded.current_6h_usd,
              change_pct = excluded.change_pct,
-             canary_current_usd = excluded.canary_current_usd,
-             canary_change_pct = excluded.canary_change_pct,
+             canary_current_usd = NULL,
+             canary_change_pct = NULL,
              shifted_contributors = excluded.shifted_contributors,
              total_contributors = excluded.total_contributors,
              matched_delta_pct = excluded.matched_delta_pct,
@@ -355,9 +350,6 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
             alert.baseline_7d_usd,
             alert.current_6h_usd,
             alert.change_pct,
-            alert.canary_baseline_usd,
-            alert.canary_current_usd,
-            alert.canary_change_pct,
             alert.shifted_contributors,
             alert.total_contributors,
             alert.matched_delta_pct,
@@ -372,9 +364,9 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
       sql.all(
         `SELECT id, provider, plan_tier, window_type, severity, detected_at,
                 baseline_7d_usd, current_6h_usd, change_pct,
-                canary_baseline_usd, canary_current_usd, canary_change_pct,
                 shifted_contributors, total_contributors, matched_delta_pct, summary
          FROM nerf_alerts
+         WHERE severity != 'canary_confirmed'
          ORDER BY detected_at DESC
          LIMIT ?`,
         [limit],
@@ -384,19 +376,19 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
     upsertSnapshotMetadata: (meta: SnapshotMetadata) =>
       sql.run(
         `INSERT INTO daily_snapshots (date_utc, json_key, csv_key, burst_count, canary_count, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, 0, ?)
          ON CONFLICT(date_utc) DO UPDATE SET
            json_key = excluded.json_key,
            csv_key = excluded.csv_key,
            burst_count = excluded.burst_count,
-           canary_count = excluded.canary_count,
+           canary_count = 0,
            created_at = excluded.created_at`,
-        [meta.date_utc, meta.json_key, meta.csv_key, meta.burst_count, meta.canary_count, meta.created_at],
+        [meta.date_utc, meta.json_key, meta.csv_key, meta.burst_count, meta.created_at],
       ).pipe(Effect.asVoid),
 
     listSnapshots: (limit: number) =>
       sql.all(
-        "SELECT date_utc, json_key, csv_key, burst_count, canary_count, created_at FROM daily_snapshots ORDER BY date_utc DESC LIMIT ?",
+        "SELECT date_utc, json_key, csv_key, burst_count, created_at FROM daily_snapshots ORDER BY date_utc DESC LIMIT ?",
         [limit],
         SnapshotMetadata,
       ),

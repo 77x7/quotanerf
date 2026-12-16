@@ -22,7 +22,7 @@ export interface CliPaths {
   readonly configDir: string;
   readonly dataDir: string;
   readonly configFile: string;
-  readonly tokenFile: string;
+  readonly keyFile: string;
   readonly stateFile: string;
   readonly sentLogFile: string;
   readonly claudeQuotaFile: string;
@@ -83,7 +83,7 @@ export function resolveCliPaths(overrides?: PathOverrides): CliPaths {
     configDir,
     dataDir,
     configFile: path.join(configDir, "config.json"),
-    tokenFile: path.join(configDir, "contributor.token"),
+    keyFile: path.join(configDir, "reporter.key"),
     stateFile: path.join(dataDir, "state.json"),
     sentLogFile: path.join(dataDir, "sent-log.jsonl"),
     claudeQuotaFile: path.join(dataDir, "quota-claude.jsonl"),

@@ -1,12 +1,10 @@
+import { createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { Effect, Option, Schema } from "effect";
 import {
-  CanarySubmission,
   decodeStrictTelemetryJson,
   formatUtcIso,
-  GitHubDevicePollResponse,
-  GitHubDeviceStartResponse,
   IngestResponse,
   MAX_INGEST_BATCH_SIZE,
   type IngestBurstOutcome,
@@ -31,10 +29,16 @@ export const SentLogEntry = Schema.Struct({
 });
 export interface SentLogEntry extends Schema.Schema.Type<typeof SentLogEntry> {}
 
+const ApiErrorJson = Schema.fromJsonString(Schema.Struct({ message: Schema.NonEmptyString }));
 const SentLogJson = Schema.fromJsonString(SentLogEntry);
-const DeviceStartJson = Schema.fromJsonString(GitHubDeviceStartResponse);
-const DevicePollJson = Schema.fromJsonString(GitHubDevicePollResponse);
 const IngestResponseJson = Schema.fromJsonString(IngestResponse);
+
+export function signReport(keyHex: string, body: string, now = Date.now()): string {
+  const key = createPrivateKey({ key: Buffer.from(keyHex, "hex"), format: "der", type: "pkcs8" });
+  const pub = createPublicKey(key).export({format: "der", type: "spki"}).subarray(-32);
+  const signature = sign(null, Buffer.from(`qn-v1:${now}:${body}`), key);
+  return `Ed25519 ${pub.toString("hex")}.${now}.${signature.toString("hex")}`;
+}
 
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "");
@@ -61,6 +65,7 @@ async function postJsonFollowing308(
         ...headers,
       },
       body: bodyJson,
+      signal: AbortSignal.timeout(30_000),
       redirect: "manual",
     });
 
@@ -102,8 +107,10 @@ function postJsonDecoded<T>(params: {
         }),
     });
     if (!res.ok) {
+      const error = Schema.decodeUnknownOption(ApiErrorJson)(text);
+      const message = Option.isSome(error) ? error.value.message : `Request failed (HTTP ${res.status}). Try again later.`;
       return yield* Effect.fail(
-        new ApiClientError({ operation: params.postOp, status: res.status, message: text }),
+        new ApiClientError({ operation: params.postOp, status: res.status, message }),
       );
     }
     const data = yield* Schema.decodeUnknownEffect(params.codec)(text).pipe(
@@ -143,35 +150,6 @@ function appendSentLog(params: {
   });
 }
 
-export function startGitHubDeviceFlow(
-  apiBaseUrl: string,
-): Effect.Effect<GitHubDeviceStartResponse, ApiClientError> {
-  return postJsonDecoded({
-    url: `${normalizeBaseUrl(apiBaseUrl)}/api/v1/auth/github/device`,
-    bodyJson: "{}",
-    headers: {},
-    codec: DeviceStartJson,
-    postOp: "auth.device",
-    readOp: "auth.device.read",
-    decodeOp: "auth.device.decode",
-  }).pipe(Effect.map((r) => r.data));
-}
-
-export function pollGitHubDeviceFlow(
-  apiBaseUrl: string,
-  deviceCode: string,
-): Effect.Effect<GitHubDevicePollResponse, ApiClientError> {
-  return postJsonDecoded({
-    url: `${normalizeBaseUrl(apiBaseUrl)}/api/v1/auth/github/poll`,
-    bodyJson: JSON.stringify({ device_code: deviceCode }),
-    headers: {},
-    codec: DevicePollJson,
-    postOp: "auth.poll",
-    readOp: "auth.poll.read",
-    decodeOp: "auth.poll.decode",
-  }).pipe(Effect.map((r) => r.data));
-}
-
 /**
  * Re-validate every payload against the strict numbers-and-enums allowlist, chunk
  * into protocol-sized batches (<= MAX_INGEST_BATCH_SIZE = 32), audit each delivered
@@ -179,7 +157,7 @@ export function pollGitHubDeviceFlow(
  */
 export function uploadBursts(params: {
   readonly apiBaseUrl: string;
-  readonly contributorToken: string;
+  readonly signingKey: string;
   readonly payloads: ReadonlyArray<TelemetryPayload>;
   readonly sentLogFile: string;
   readonly onChunkUploaded?: (startIndex: number, count: number) => Promise<void>;
@@ -201,16 +179,23 @@ export function uploadBursts(params: {
 
     for (let offset = 0; offset < validated.length; offset += MAX_INGEST_BATCH_SIZE) {
       const chunk = validated.slice(offset, offset + MAX_INGEST_BATCH_SIZE);
+      const bodyJson = JSON.stringify({ bursts: chunk });
       const { status, data } = yield* postJsonDecoded({
         url,
-        bodyJson: JSON.stringify({ bursts: chunk }),
-        headers: { authorization: `Bearer ${params.contributorToken}` },
+        bodyJson,
+        headers: { authorization: signReport(params.signingKey, bodyJson) },
         codec: IngestResponseJson,
         postOp: "ingest.post",
         readOp: "ingest.read",
         decodeOp: "ingest.decode",
       });
 
+      if (data.outcomes.length !== chunk.length || data.outcomes.some((row, i) => row.index !== i)) {
+        return yield* Effect.fail(new ApiClientError({
+          operation: "ingest.acknowledge",
+          message: "The server didn’t acknowledge every report. QuotaNerf kept this batch for the next sync.",
+        }));
+      }
       yield* appendSentLog({
         sentLogFile: params.sentLogFile,
         endpoint: url,
@@ -245,40 +230,6 @@ export function uploadBursts(params: {
       excluded: totalExcluded,
       outcomes: allOutcomes,
     };
-  });
-}
-
-export function uploadCanarySubmission(params: {
-  readonly apiBaseUrl: string;
-  readonly submission: CanarySubmission;
-  readonly sentLogFile: string;
-}): Effect.Effect<IngestResponse, ApiClientError> {
-  return Effect.gen(function* () {
-    const validated = yield* Schema.decodeUnknownEffect(CanarySubmission, {
-      onExcessProperty: "error",
-    })(params.submission).pipe(
-      Effect.mapError((err) => new ApiClientError({ operation: "canary.validate", message: err.message })),
-    );
-    const url = `${normalizeBaseUrl(params.apiBaseUrl)}/api/v1/canary/ingest`;
-    const { status, data } = yield* postJsonDecoded({
-      url,
-      bodyJson: JSON.stringify(validated),
-      headers: {},
-      codec: IngestResponseJson,
-      postOp: "canary.post",
-      readOp: "canary.read",
-      decodeOp: "canary.decode",
-    });
-
-    yield* appendSentLog({
-      sentLogFile: params.sentLogFile,
-      endpoint: url,
-      status,
-      payloads: [validated],
-      operation: "canary.auditLog",
-    });
-
-    return data;
   });
 }
 

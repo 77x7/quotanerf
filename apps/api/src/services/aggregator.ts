@@ -2,23 +2,18 @@ import { Effect, Option, Schema } from "effect";
 import {
   buildPeakOffPeakHeatmap,
   buildVerbosityTrends,
-  CANARY_MIN_RUNS_FOR_CONFIRMATION,
   COMMUNITY_QUORUM_CONTRIBUTORS,
-  computeMatchedContributorDelta,
-  DashboardSummaryResponse,
+  pairedChanges,
+  reporterWeights,
+  DashboardEstimates,
   detectNerfShift,
-  estimateBurstImpliedUsd,
   estimateWindowValue,
   filterMadOutliers,
-  fitWeightedQuantileRegression,
   formatUtcIso,
   HeatmapResponse,
   median,
-  MODEL_PRICING,
   NERF_SHIFT_THRESHOLD_PCT,
-  percentDelta,
   PLAN_TIER_CATALOG,
-  PRICING_VERSION,
   REFERENCE_WORKLOADS,
   TimeseriesResponse,
   WINDOW_TYPES,
@@ -42,24 +37,29 @@ import {
   type HourlyAggregateRow,
   type StorageError,
 } from "./storage.ts";
+import { loadCatalog } from "./catalog.ts";
 
-export const CACHE_KEY_SUMMARY = "dashboard:summary:v1";
+function summaryKey(version: string) {
+  return `dashboard:v3:summary:${version}`;
+}
 
-export function cacheKeyTimeseries(
+function cacheKeyTimeseries(
+  version: string,
   provider: Provider,
   planTier: PlanTier,
   windowType: WindowType,
   range: TimeRange,
 ): string {
-  return `dashboard:ts:v1:${provider}:${planTier}:${windowType}:${range}`;
+  return `dashboard:v3:ts:${version}:${provider}:${planTier}:${windowType}:${range}`;
 }
 
-export function cacheKeyHeatmap(
+function cacheKeyHeatmap(
+  version: string,
   provider: Provider,
   planTier: PlanTier,
   windowType: WindowType,
 ): string {
-  return `dashboard:heatmap:v1:${provider}:${planTier}:${windowType}`;
+  return `dashboard:v3:heatmap:${version}:${provider}:${planTier}:${windowType}`;
 }
 
 function shiftIsoHours(baseIso: string, deltaHours: number): string {
@@ -71,11 +71,6 @@ function rangeDays(range: TimeRange): number {
   if (range === "7d") return 7;
   if (range === "30d") return 30;
   return 90;
-}
-
-function medianCanaryUsd(bursts: ReadonlyArray<StoredBurst>, provider: Provider): number | null {
-  const vals = bursts.map((b) => estimateBurstImpliedUsd(b, provider)).filter((v) => v > 0);
-  return vals.length > 0 ? Number(median(vals).toFixed(2)) : null;
 }
 
 function nullableEstimateFields(est: ReturnType<typeof estimateWindowValue>) {
@@ -115,9 +110,8 @@ function computeHourlyRow(
   bucketBursts: ReadonlyArray<StoredBurst>,
   nowIso: string,
 ): HourlyAggregateRow {
-  const canaryBursts = bucketBursts.filter((b) => b.is_canary && b.status === "accepted");
   const communityClean = filterMadOutliers(
-    bucketBursts.filter((b) => !b.is_canary && b.status === "accepted"),
+    bucketBursts.filter((b) => b.status === "accepted"),
     provider,
   ).accepted;
 
@@ -128,7 +122,7 @@ function computeHourlyRow(
     }),
   );
 
-  const turnBursts = [...canaryBursts, ...communityClean].filter((b) => b.turns > 0);
+  const turnBursts = communityClean.filter((b) => b.turns > 0);
   const outPerTurn = turnBursts.map((b) => b.delta_output_tokens / b.turns);
   const reasonPerTurn = turnBursts.map((b) => b.delta_reasoning_tokens / b.turns);
 
@@ -137,8 +131,6 @@ function computeHourlyRow(
     plan_tier: planTier,
     window_type: windowType,
     bucket_utc: bucketUtc,
-    canary_usd: medianCanaryUsd(canaryBursts, provider),
-    canary_runs: canaryBursts.length,
     community_q20_usd: est.q20,
     community_q25_usd: est.q25,
     community_q30_usd: est.q30,
@@ -156,10 +148,56 @@ function computeHourlyRow(
   };
 }
 
+// Exclude coordinated copies from estimates without erasing raw audit records.
+// The hourly cap already bounds an installation to one accepted report per slice.
+export function eligibleReports<T extends StoredBurst>(rows: readonly T[], nowIso: string, weights = reporterWeights(rows, nowIso)): T[] {
+  const copies = new Map<string, Set<string>>();
+  const sessions = new Map<string, Set<string>>();
+  const firstSeen = new Map<string, number>();
+  const volume = new Map<string, number>();
+  const now = Date.parse(nowIso);
+  for (const r of rows) {
+    if (r.status !== "accepted") continue;
+    const id = r.contributor_hash;
+    const received = Date.parse(r.received_at);
+    firstSeen.set(id, Math.min(firstSeen.get(id) ?? received, received));
+    if (received >= now - 3600_000) volume.set(id,(volume.get(id) ?? 0)+1);
+    const fingerprint = [r.provider,r.model,r.plan_tier,r.window_type,r.start_ts,r.end_ts,
+      r.delta_input_tokens,r.delta_output_tokens,r.delta_cached_tokens,r.delta_pct].join("|");
+    const owners = copies.get(fingerprint) ?? new Set<string>();
+    owners.add(id);
+    copies.set(fingerprint,owners);
+    const timing = [r.provider,r.model,r.window_type,r.start_ts,r.end_ts].join("|");
+    const synchronized = sessions.get(timing) ?? new Set<string>();
+    synchronized.add(id);
+    sessions.set(timing,synchronized);
+  }
+  const excluded = new Set<string>();
+  for (const ids of copies.values()) if (ids.size >= 2) for (const id of ids) excluded.add(id);
+  const hits = new Map<string,number>();
+  for (const ids of sessions.values()) {
+    if (ids.size < 5) continue;
+    for (const id of ids) hits.set(id,(hits.get(id) ?? 0)+1);
+  }
+  const registrations = new Map<number,number>();
+  for (const time of firstSeen.values()) {
+    const minute = Math.floor(time/60000);
+    registrations.set(minute,(registrations.get(minute) ?? 0)+1);
+  }
+  return rows.filter(r => {
+    const id = r.contributor_hash;
+    const start = firstSeen.get(id);
+    if (!weights.get(id) || excluded.has(id) || start === undefined || (hits.get(id) ?? 0) >= 3) return false;
+    if ((registrations.get(Math.floor(start/60000)) ?? 0) >= 25 && now-start < 7*86400_000) return false;
+    return (volume.get(id) ?? 0) <= 24 || Date.parse(r.received_at) < now-3600_000;
+  });
+}
+
 function buildProviderTierSummary(
   provider: Provider,
   planTier: PlanTier,
   windowType: WindowType,
+  weights: ReadonlyMap<string, number>,
   bursts7d: ReadonlyArray<StoredBurst>,
   recent6h: ReadonlyArray<StoredBurst>,
   alert: NerfAlert | null,
@@ -167,46 +205,44 @@ function buildProviderTierSummary(
 ): ProviderTierSummary {
   const accepted7d = bursts7d.filter((b) => b.status === "accepted");
   const diagnostics7d = bursts7d.filter((b) => b.status === "web_bleed_diagnostic");
-  const canary7d = accepted7d.filter((b) => b.is_canary);
-  const comm7d = filterMadOutliers(accepted7d.filter((b) => !b.is_canary), provider).accepted;
-
-  const recentCanary = recent6h.filter((b) => b.is_canary && b.status === "accepted");
+  const comm7d = filterMadOutliers(accepted7d, provider).accepted;
   const recentComm = filterMadOutliers(
-    recent6h.filter((b) => !b.is_canary && b.status === "accepted"),
+    recent6h.filter((b) => b.status === "accepted"),
     provider,
   ).accepted;
 
-  const baseRaw = estimateWindowValue(comm7d, provider, { bootstrapSamples: 80, seed: 101 });
+  const start = shiftIsoHours(nowIso, -30);
+  const end = shiftIsoHours(nowIso, -24);
+  const yesterday = filterMadOutliers(accepted7d.filter(b =>
+    b.bucket_utc >= start && b.bucket_utc < end
+  ), provider).accepted;
+  const cutoff = shiftIsoHours(nowIso, -6);
+  const baseline = filterMadOutliers(accepted7d.filter(b => b.bucket_utc < cutoff), provider).accepted;
+  const matched = pairedChanges(baseline, recentComm, weights);
+  const daily = pairedChanges(yesterday, recentComm, weights);
+  const baseRaw = estimateWindowValue(matched.baselineRows, provider, { bootstrapSamples: 80, seed: 101 });
   const curRaw =
-    recentComm.length >= 2
-      ? estimateWindowValue(recentComm, provider, { bootstrapSamples: 80, seed: 103 })
-      : baseRaw;
+    matched.total >= 1
+      ? estimateWindowValue(matched.recentRows, provider, { bootstrapSamples: 80, seed: 103 })
+      : estimateWindowValue(recentComm.length > 0 ? recentComm : comm7d, provider, { bootstrapSamples: 80, seed: 103 });
 
   const base = nullableEstimateFields(baseRaw);
   const cur = nullableEstimateFields(curRaw);
-  const latestCanaryUsd = medianCanaryUsd(
-    recentCanary.length > 0 ? recentCanary : canary7d.slice(-4),
-    provider,
-  );
-  const baseline7dUsd = base.q25 ?? latestCanaryUsd;
-  const matched = computeMatchedContributorDelta(comm7d, recentComm, provider);
-
   return {
     provider,
     plan_tier: planTier,
     window_type: windowType,
-    latest_canary_usd: latestCanaryUsd,
+    delta_vs_yesterday_pct: daily.total >= 1 ? daily.matchedDeltaPct : null,
     latest_community_q25_usd: cur.q25,
     latest_community_q50_usd: cur.q50,
     ci95_low_usd: cur.ciLow,
     ci95_high_usd: cur.ciHigh,
     iqr_p25_usd: cur.iqrLow,
     iqr_p75_usd: cur.iqrHigh,
-    baseline_7d_usd: baseline7dUsd,
-    delta_vs_7d_pct: percentDelta(cur.q25, baseline7dUsd),
-    matched_delta_pct: matched.deltaPct,
+    baseline_7d_usd: matched.total >= 1 ? base.q25 : null,
+    delta_vs_7d_pct: matched.total >= 1 ? matched.matchedDeltaPct : null,
+    matched_delta_pct: matched.matchedDeltaPct,
     unique_contributors_7d: new Set(comm7d.map((b) => b.contributor_hash)).size,
-    canary_runs_7d: canary7d.length,
     accepted_bursts_7d: accepted7d.length,
     web_bleed_diagnostics_7d: diagnostics7d.length,
     alert_severity: alert?.severity ?? "normal",
@@ -244,8 +280,6 @@ function groupBySlice(
 function toTimeseriesPoint(row: HourlyAggregateRow): TimeseriesPoint {
   return {
     bucket_utc: row.bucket_utc,
-    canary_usd: row.canary_usd,
-    canary_runs: row.canary_runs,
     community_q20_usd: row.community_q20_usd,
     community_q25_usd: row.community_q25_usd,
     community_q30_usd: row.community_q30_usd,
@@ -283,9 +317,11 @@ function readCachedJson<T>(
  */
 export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")(function* (
   nowIso?: string,
+  loaded?: Effect.Success<ReturnType<typeof loadCatalog>>,
 ) {
   const store = yield* BurstStore;
   const cache = yield* CacheStore;
+  const catalog = loaded ?? (yield* loadCatalog());
   const webhook = yield* AlertWebhook;
 
   const ts = nowIso ?? formatUtcIso();
@@ -303,8 +339,11 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
 
   for (const tierMeta of PLAN_TIER_CATALOG) {
     for (const windowType of WINDOW_TYPES) {
-      const sliceBursts = burstsBySlice.get(`${tierMeta.provider}|${tierMeta.tier}|${windowType}`);
-      if (sliceBursts === undefined || sliceBursts.length === 0) continue;
+      const rawSlice = burstsBySlice.get(`${tierMeta.provider}|${tierMeta.tier}|${windowType}`);
+      if (!rawSlice) continue;
+      const weights = reporterWeights(rawSlice, ts);
+      const sliceBursts = catalog.priced(eligibleReports(rawSlice, ts, weights));
+      if (!sliceBursts.length) continue;
       slicesProcessed += 1;
 
       const byBucket = groupByBucket(sliceBursts);
@@ -321,9 +360,13 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
           bucketBursts,
           ts,
         );
-        yield* store.upsertHourlyAggregate(row);
         rows.push(row);
         hourlyRowsWritten += 1;
+      }
+
+      // Send bounded JSON batches instead of one D1 request per historical hour.
+      for (let offset = 0; offset < rows.length; offset += 240) {
+        yield* store.upsertHourlyAggregates(rows.slice(offset, offset + 240), catalog.version);
       }
 
       const bursts7d = sliceBursts.filter((b) => b.bucket_utc >= since7d);
@@ -334,14 +377,15 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
         provider: tierMeta.provider,
         planTier: tierMeta.tier,
         windowType,
-        baselineBursts: baseline7dOnly.length >= 2 ? baseline7dOnly : bursts7d,
+        weights,
+        baselineBursts: baseline7dOnly,
         recentBursts: recent6h,
         nowIso: ts,
       });
 
       if (alert !== null) {
         let dispatchedAt: string | null = null;
-        if (alert.severity === "canary_confirmed" || alert.severity === "community_quorum") {
+        if (alert.severity === "community_quorum") {
           const sent = yield* webhook.notify(alert);
           if (sent) dispatchedAt = ts;
         }
@@ -353,6 +397,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
         tierMeta.provider,
         tierMeta.tier,
         windowType,
+        weights,
         bursts7d,
         recent6h,
         alert,
@@ -368,7 +413,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
         ts,
       );
       cacheWrites.push({
-        key: cacheKeyHeatmap(tierMeta.provider, tierMeta.tier, windowType),
+        key: cacheKeyHeatmap(catalog.version, tierMeta.provider, tierMeta.tier, windowType),
         value: JSON.stringify(heatmap),
         ttl: 7200,
       });
@@ -383,14 +428,14 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
           window_type: windowType,
           range,
           generated_at: ts,
-          pricing_version: PRICING_VERSION,
+          pricing_version: catalog.version,
           points: rangeRows.map(toTimeseriesPoint),
           beta_current: summary.beta_q25,
           beta_baseline_7d: summary.beta_baseline_7d,
           verbosity: [...buildVerbosityTrends(rangeBursts)],
         };
         cacheWrites.push({
-          key: cacheKeyTimeseries(tierMeta.provider, tierMeta.tier, windowType, range),
+          key: cacheKeyTimeseries(catalog.version, tierMeta.provider, tierMeta.tier, windowType, range),
           value: JSON.stringify(tsResp),
           ttl: 7200,
         });
@@ -398,14 +443,14 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
     }
   }
 
-  const summaryPayload: DashboardSummaryResponse = {
+  const summaryPayload: Schema.Schema.Type<typeof DashboardEstimates> = {
     generated_at: ts,
-    pricing_version: PRICING_VERSION,
+    pricing_version: catalog.version,
     summaries,
     active_alerts: activeAlerts,
   };
   cacheWrites.push({
-    key: CACHE_KEY_SUMMARY,
+    key: summaryKey(catalog.version),
     value: JSON.stringify(summaryPayload),
     ttl: 7200,
   });
@@ -431,7 +476,6 @@ const CSV_HEADER = [
   "reasoning_effort",
   "cli_version",
   "window_type",
-  "is_canary",
   "status",
   "delta_pct",
   "delta_input_tokens",
@@ -452,6 +496,7 @@ export const runNightlySnapshotExport = Effect.fn("Aggregator.runNightlySnapshot
 ) {
   const store = yield* BurstStore;
   const snapshots = yield* SnapshotStore;
+  const catalog = yield* loadCatalog();
   const createdAt = nowIso ?? formatUtcIso();
 
   const dayBursts = yield* store.queryBursts({
@@ -467,7 +512,6 @@ export const runNightlySnapshotExport = Effect.fn("Aggregator.runNightlySnapshot
     reasoning_effort: b.reasoning_effort,
     cli_version: b.cli_version,
     window_type: b.window_type,
-    is_canary: b.is_canary,
     status: b.status,
     delta_pct: b.delta_pct,
     delta_input_tokens: b.delta_input_tokens,
@@ -485,7 +529,7 @@ export const runNightlySnapshotExport = Effect.fn("Aggregator.runNightlySnapshot
     {
       date_utc: dateUtc,
       generated_at: createdAt,
-      pricing_version: PRICING_VERSION,
+      pricing_version: catalog.version,
       burst_count: anonymized.length,
       bursts: anonymized,
     },
@@ -504,7 +548,6 @@ export const runNightlySnapshotExport = Effect.fn("Aggregator.runNightlySnapshot
         r.reasoning_effort,
         r.cli_version,
         r.window_type,
-        r.is_canary ? "1" : "0",
         r.status,
         String(r.delta_pct),
         String(r.delta_input_tokens),
@@ -530,23 +573,28 @@ export const runNightlySnapshotExport = Effect.fn("Aggregator.runNightlySnapshot
     json_key: jsonKey,
     csv_key: csvKey,
     burst_count: anonymized.length,
-    canary_count: anonymized.filter((r) => r.is_canary).length,
     created_at: createdAt,
   };
   yield* store.upsertSnapshotMetadata(meta);
   return meta;
 });
 
-const SummaryJsonCodec = Schema.fromJsonString(DashboardSummaryResponse);
+const SummaryJsonCodec = Schema.fromJsonString(DashboardEstimates);
 const TimeseriesJsonCodec = Schema.fromJsonString(TimeseriesResponse);
 const HeatmapJsonCodec = Schema.fromJsonString(HeatmapResponse);
 
 export const getDashboardSummary = Effect.fn("Aggregator.getDashboardSummary")(function* () {
   const cache = yield* CacheStore;
-  const cached = yield* readCachedJson(cache, CACHE_KEY_SUMMARY, SummaryJsonCodec);
-  if (cached !== null) return cached;
-  const fresh = yield* runHourlyAggregation();
-  return fresh.summaryPayload;
+  const catalog = yield* loadCatalog();
+  // Receipts change between hourly estimates and include reports still awaiting trust.
+  const store = yield* BurstStore;
+  const now = new Date().toISOString();
+  const [cached, activity_24h] = yield* Effect.all([
+    readCachedJson(cache, summaryKey(catalog.version), SummaryJsonCodec),
+    store.providerActivity(shiftIsoHours(now, -24), now),
+  ], { concurrency: 2 });
+  const estimates = cached ?? (yield* runHourlyAggregation(undefined, catalog)).summaryPayload;
+  return { ...estimates, activity_24h };
 });
 
 export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (params: {
@@ -557,60 +605,57 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   readonly nowIso?: string;
 }) {
   const cache = yield* CacheStore;
-  const key = cacheKeyTimeseries(params.provider, params.planTier, params.windowType, params.range);
+  const catalog = yield* loadCatalog();
+  const key = cacheKeyTimeseries(catalog.version, params.provider, params.planTier, params.windowType, params.range);
   const cached = yield* readCachedJson(cache, key, TimeseriesJsonCodec);
   if (cached !== null) return cached;
 
   const store = yield* BurstStore;
   const nowIso = params.nowIso ?? formatUtcIso();
   const since = shiftIsoHours(nowIso, -rangeDays(params.range) * 24);
-  const [rows, bursts] = yield* Effect.all(
+  const [rows, rawBursts] = yield* Effect.all(
     [
       store.queryHourlyAggregates({
         provider: params.provider,
         planTier: params.planTier,
         windowType: params.windowType,
         sinceBucketUtc: since,
+        pricingVersion: catalog.version,
       }),
       store.queryBursts({
         provider: params.provider,
         plan_tier: params.planTier,
         window_type: params.windowType,
-        since_bucket_utc: since,
+        since_bucket_utc: shiftIsoHours(nowIso, -Math.max(30,rangeDays(params.range))*24),
       }),
     ],
     { concurrency: 2 },
   );
 
+  const bursts = catalog.priced(eligibleReports(rawBursts, nowIso)).filter(b => b.bucket_utc >= since);
+  // Older hours may predate this catalog and lie outside the hourly rebuild.
+  const currentRows = new Map(rows.map(row => [row.bucket_utc, row]));
+  const points = Array.from(groupByBucket(bursts), ([hour, group]) =>
+    toTimeseriesPoint(currentRows.get(hour) ??
+      computeHourlyRow(params.provider, params.planTier, params.windowType, hour, group, nowIso)),
+  );
   // Match the hourly job's exact 7d baseline and 6h current window regardless of display range (7d/30d/90d).
   const since7d = shiftIsoHours(nowIso, -7 * 24);
   const since6h = shiftIsoHours(nowIso, -6);
-  const comm7d = filterMadOutliers(
-    bursts.filter((b) => b.bucket_utc >= since7d && !b.is_canary && b.status === "accepted"),
-    params.provider,
-  ).accepted;
-  const comm6h = filterMadOutliers(
-    bursts.filter((b) => b.bucket_utc >= since6h && !b.is_canary && b.status === "accepted"),
-    params.provider,
-  ).accepted;
-
-  const baseFit =
-    comm7d.length > 0 ? fitWeightedQuantileRegression(comm7d, params.provider, 0.25) : null;
-  const baseBeta = baseFit !== null && baseFit.impliedWindowUsd > 0 ? baseFit.weights : null;
-  const curFit =
-    comm6h.length >= 2 ? fitWeightedQuantileRegression(comm6h, params.provider, 0.25) : null;
-  const curBeta = curFit !== null && curFit.impliedWindowUsd > 0 ? curFit.weights : baseBeta;
-
+  const summary = buildProviderTierSummary(
+    params.provider, params.planTier, params.windowType, reporterWeights(rawBursts, nowIso),
+    bursts.filter(b => b.bucket_utc >= since7d), bursts.filter(b => b.bucket_utc >= since6h), null, nowIso,
+  );
   const response: TimeseriesResponse = {
     provider: params.provider,
     plan_tier: params.planTier,
     window_type: params.windowType,
     range: params.range,
     generated_at: nowIso,
-    pricing_version: PRICING_VERSION,
-    points: rows.map(toTimeseriesPoint),
-    beta_current: curBeta,
-    beta_baseline_7d: baseBeta,
+    pricing_version: catalog.version,
+    points,
+    beta_current: summary.beta_q25,
+    beta_baseline_7d: summary.beta_baseline_7d,
     verbosity: [...buildVerbosityTrends(bursts)],
   };
   yield* cache.put(key, JSON.stringify(response), 1800);
@@ -623,7 +668,8 @@ export const getHeatmap = Effect.fn("Aggregator.getHeatmap")(function* (params: 
   readonly windowType: WindowType;
 }) {
   const cache = yield* CacheStore;
-  const key = cacheKeyHeatmap(params.provider, params.planTier, params.windowType);
+  const catalog = yield* loadCatalog();
+  const key = cacheKeyHeatmap(catalog.version, params.provider, params.planTier, params.windowType);
   const cached = yield* readCachedJson(cache, key, HeatmapJsonCodec);
   if (cached !== null) return cached;
 
@@ -636,7 +682,7 @@ export const getHeatmap = Effect.fn("Aggregator.getHeatmap")(function* (params: 
     since_bucket_utc: shiftIsoHours(nowIso, -30 * 24),
   });
   const computed = buildPeakOffPeakHeatmap(
-    bursts,
+    catalog.priced(eligibleReports(bursts, nowIso)),
     params.provider,
     params.planTier,
     params.windowType,
@@ -646,37 +692,24 @@ export const getHeatmap = Effect.fn("Aggregator.getHeatmap")(function* (params: 
   return computed;
 });
 
-function inferModelProvider(model: string): Provider {
-  if (model.startsWith("claude-")) return "claude";
-  if (model.startsWith("gemini-")) return "antigravity";
-  return "codex";
-}
-
-export function buildMethodologyDocument(): MethodologyResponse {
+export const buildMethodologyDocument = Effect.fn("Pricing.methodology")(function* () {
+  const catalog = yield* loadCatalog();
   return {
-    pricing_version: PRICING_VERSION,
-    pricing_table: [...MODEL_PRICING.entries()].map(([model, rates]) => ({
-      provider: inferModelProvider(model),
-      model,
-      inputPer1M: rates.inputPer1M,
-      cachedInputPer1M: rates.cachedInputPer1M,
-      cacheWritePer1M: rates.cacheWritePer1M,
-      outputPer1M: rates.outputPer1M,
-      reasoningPer1M: rates.reasoningPer1M,
-    })),
+    pricing_version: catalog.version,
+    pricing_table: [...catalog.frozen.values()],
+    last_verified_prices: [...catalog.latest.values()],
     reference_workloads: REFERENCE_WORKLOADS,
     estimator: {
       model: "delta_q_i = sum_k beta_k * T_ik + U_i - E_i + eps_i",
       quantiles: [0.2, 0.25, 0.3, 0.5],
       ci_method: "contributor-level block bootstrap 95% CI + IQR (P25-P75)",
-      weighting: "equal weight per unique contributor (1 / (n_c * C))",
+      weighting: "One matched change per installation, weighted by activity and reporting history",
       outlier_filter: "3x MAD consistency-scaled per slice",
       overlap_filter: "exact [start_ts, end_ts] cross-machine interval overlap",
     },
     quorum: {
       community_min_contributors: COMMUNITY_QUORUM_CONTRIBUTORS,
-      canary_min_runs: CANARY_MIN_RUNS_FOR_CONFIRMATION,
       shift_threshold_pct: NERF_SHIFT_THRESHOLD_PCT,
     },
-  };
-}
+  } satisfies MethodologyResponse;
+});

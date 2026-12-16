@@ -2,7 +2,6 @@ import { createServer } from "node:http";
 import { buffer as readStreamBuffer } from "node:stream/consumers";
 import { Effect, Layer } from "effect";
 import { formatUtcIso } from "@quotanerf/shared";
-import { liveGitHubAuthLayer } from "./adapters/github.ts";
 import {
   httpAlertWebhookLayer,
   memoryCacheLayer,
@@ -11,7 +10,6 @@ import {
 import { createSqliteBurstStore } from "./adapters/sqlite.ts";
 import { handleApiRequest } from "./router.ts";
 import { seedLocalDatabase } from "./seed.ts";
-import { ApiSecrets } from "./services/storage.ts";
 
 const PORT = Number(process.env["PORT"] ?? 8787);
 const HOST = process.env["HOST"] ?? "0.0.0.0";
@@ -20,25 +18,14 @@ const SHOULD_SEED = process.env["QUOTANERF_NO_SEED"] !== "1";
 
 async function main(): Promise<void> {
   const sqlite = createSqliteBurstStore(DB_PATH);
-  const secretsLayer = Layer.succeed(ApiSecrets, {
-    githubTokenSalt: process.env["GITHUB_TOKEN_SALT"] ?? "quotanerf-local-salt",
-    canarySigningSecret: process.env["CANARY_SIGNING_SECRET"] ?? "quotanerf-local-canary-secret",
-    minGitHubAccountAgeDays: 30,
-  });
   const cacheLayer = memoryCacheLayer();
   const snapshotLayer = memorySnapshotLayer();
   const webhookLayer = httpAlertWebhookLayer(process.env["ALERT_WEBHOOK_URL"]);
-  const githubLayer = liveGitHubAuthLayer({
-    clientId: process.env["GITHUB_CLIENT_ID"],
-  }).pipe(Layer.provide(Layer.mergeAll(sqlite.layer, secretsLayer)));
-
   const appLayer = Layer.mergeAll(
     sqlite.layer,
     cacheLayer,
     snapshotLayer,
     webhookLayer,
-    secretsLayer,
-    githubLayer,
   );
 
   if (SHOULD_SEED) {

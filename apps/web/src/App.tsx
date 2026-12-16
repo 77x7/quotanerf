@@ -50,7 +50,6 @@ function formatDelta(delta: number | null): string {
 }
 
 function severityLabel(severity: ProviderTierSummary["alert_severity"]): string {
-  if (severity === "canary_confirmed") return "Nerf confirmed (Canary)";
   if (severity === "community_quorum") return "Nerf quorum (>=25 devs)";
   if (severity === "watching") return "Watching shift";
   return "Stable";
@@ -117,8 +116,7 @@ function HeroSummaryHeader({
   readonly planTier: PlanTier;
   readonly activeSummary: ProviderTierSummary | null;
 }) {
-  const headlineUsd =
-    activeSummary?.latest_canary_usd ?? activeSummary?.latest_community_q25_usd ?? null;
+  const headlineUsd = activeSummary?.latest_community_q25_usd ?? null;
   const delta = activeSummary?.delta_vs_7d_pct ?? null;
   const iqrText =
     activeSummary !== null &&
@@ -157,19 +155,13 @@ function HeroSummaryHeader({
       {activeSummary !== null && (
         <div className="grid grid-cols-2 gap-x-6 gap-y-1 text-xs font-mono-num sm:text-right">
           <div>
-            <span style={{ color: "var(--ink-muted)" }}>Canary </span>
-            <strong style={{ color: "var(--series-canary)" }}>
-              {formatDollar(activeSummary.latest_canary_usd)}
-            </strong>
-          </div>
-          <div>
             <span style={{ color: "var(--ink-muted)" }}>Community Q25 </span>
             <strong style={{ color: "var(--series-q25)" }}>
               {formatDollar(activeSummary.latest_community_q25_usd)}
             </strong>
           </div>
           <div style={{ color: "var(--ink-secondary)" }}>
-            {activeSummary.unique_contributors_7d} contributors, {activeSummary.canary_runs_7d} canary runs
+            {activeSummary.unique_contributors_7d} contributors
           </div>
           <div style={{ color: "var(--ink-secondary)" }}>IQR {iqrText}</div>
         </div>
@@ -204,7 +196,6 @@ function TrackedTiersTable({
             >
               <th className="py-2 font-medium">Subscription</th>
               <th className="py-2 font-medium">Window</th>
-              <th className="py-2 text-right font-medium">Canary</th>
               <th className="py-2 text-right font-medium">Community Q25</th>
               <th className="py-2 text-right font-medium">7d baseline</th>
               <th className="py-2 text-right font-medium">6h delta</th>
@@ -218,9 +209,7 @@ function TrackedTiersTable({
                 row.provider === activeProvider &&
                 row.plan_tier === activeTier &&
                 row.window_type === activeWindow;
-              const isAlert =
-                row.alert_severity === "canary_confirmed" ||
-                row.alert_severity === "community_quorum";
+              const isAlert = row.alert_severity === "community_quorum";
               return (
                 <tr
                   key={`${row.provider}-${row.plan_tier}-${row.window_type}`}
@@ -233,9 +222,6 @@ function TrackedTiersTable({
                 >
                   <td className="py-2.5 font-sans font-medium">{labelForTier(row.plan_tier)}</td>
                   <td className="py-2.5">{row.window_type}</td>
-                  <td className="py-2.5 text-right" style={{ color: "var(--series-canary)" }}>
-                    {formatDollar(row.latest_canary_usd)}
-                  </td>
                   <td className="py-2.5 text-right" style={{ color: "var(--series-q25)" }}>
                     {formatDollar(row.latest_community_q25_usd)}
                   </td>

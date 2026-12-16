@@ -1,33 +1,26 @@
 import { Effect } from "effect";
 import {
-  canonicalCanaryMessage,
   classifyIncomingBurst,
   decodeStrictBatchJson,
-  decodeStrictCanaryJson,
   floorToUtcHourIso,
   formatUtcIso,
   isPlanTierForProvider,
   sha256Hex,
-  verifyCanarySignature,
+  serializeCanonicalTelemetryPayload,
   type ExistingBurstInterval,
   type IngestBurstOutcome,
   type StoredBurst,
   type TelemetryPayload,
 } from "@quotanerf/shared";
-import { ApiSecrets, AuthError, BurstStore } from "./storage.ts";
+import { AuthError, BurstStore } from "./storage.ts";
 
-const CANARY_MAX_SKEW_MS = 10 * 60 * 1000;
+const SIGNATURE_MAX_SKEW_MS = 10 * 60 * 1000;
 const SYBIL_CAP_REASON =
   "Sybil cap: at most 1 accepted vote per contributor per (provider, plan_tier, window_type, hour)";
-
-function makeBurstId(prefix: string): string {
-  return `${prefix}_${crypto.randomUUID()}`;
-}
 
 function toStoredBurst(
   id: string,
   contributorHash: string,
-  isCanary: boolean,
   status: StoredBurst["status"],
   receivedAt: string,
   canonicalBucketUtc: string,
@@ -37,7 +30,6 @@ function toStoredBurst(
   return {
     id,
     contributor_hash: contributorHash,
-    is_canary: isCanary,
     status,
     received_at: receivedAt,
     schema_version: payload.schema_version,
@@ -68,25 +60,29 @@ function toStoredBurst(
  * enforcement, and Layer-3 physics/overlap checks.
  */
 export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(function* (
-  rawBearerToken: string | null,
+  authorization: string | null,
   rawBodyText: string,
+  allowRegistration: () => boolean,
 ) {
-  if (rawBearerToken === null || rawBearerToken.trim().length === 0) {
-    return yield* Effect.fail(
-      new AuthError({ code: "unauthorized", message: "Missing contributor Bearer token." }),
-    );
-  }
-
+  const match = /^Ed25519 ([a-f0-9]{64})\.([0-9]{13})\.([a-f0-9]{128})$/.exec(authorization ?? "");
+  const invalid = new AuthError({ code: "unauthorized", message: "Invalid or expired report signature. Check your system clock." });
+  if (!match || Math.abs(Date.now() - Number(match[2])) > SIGNATURE_MAX_SKEW_MS) return yield* Effect.fail(invalid);
+  const [, publicKey, timestamp, signature] = match;
+  const bytes = (hex: string) => Uint8Array.from(hex.match(/../g)!, pair => parseInt(pair, 16));
+  const verified = yield* Effect.tryPromise({
+    try: async () => {
+      const key = await crypto.subtle.importKey("raw", bytes(publicKey!), "Ed25519", false, ["verify"]);
+      return crypto.subtle.verify("Ed25519", key, bytes(signature!), new TextEncoder().encode(`qn-v1:${timestamp}:${rawBodyText}`));
+    },
+    catch: () => invalid,
+  });
+  if (!verified) return yield* Effect.fail(invalid);
   const store = yield* BurstStore;
-  const tokenHash = yield* Effect.promise(() => sha256Hex(rawBearerToken.trim()));
-  const contributor = yield* store.findContributorByTokenHash(tokenHash);
-  if (contributor === null) {
-    return yield* Effect.fail(
-      new AuthError({ code: "unauthorized", message: "Invalid contributor token." }),
-    );
-  }
-
+  const contributorHash = yield* Effect.promise(() => sha256Hex(publicKey!));
   const batch = yield* decodeStrictBatchJson(rawBodyText);
+  if (!(yield* store.hasReporter(contributorHash)) && !allowRegistration()) {
+    return yield* Effect.fail(new AuthError({code: "rate_limited", message: "Too many new installations. Try again later."}));
+  }
   const receivedAt = formatUtcIso();
   const lookbackIso = formatUtcIso(new Date(Date.now() - 48 * 60 * 60 * 1000));
 
@@ -122,7 +118,7 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
     if (recentIntervals === undefined) {
       recentIntervals = [
         ...(yield* store.findRecentIntervalsForContributor({
-          contributorHash: contributor.contributor_hash,
+          contributorHash: contributorHash,
           provider: payload.provider,
           windowType: payload.window_type,
           sinceIso: lookbackIso,
@@ -131,14 +127,17 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
       intervalsCache.set(intervalKey, recentIntervals);
     }
 
-    const classified = classifyIncomingBurst(payload, recentIntervals, { isCanary: false });
+    const classified = classifyIncomingBurst(payload, recentIntervals);
     let finalStatus = classified.status;
     let finalReason = classified.reason;
 
+    // The row is also the retry receipt, scoped to this contributor for its retention period.
+    const receipt = yield* Effect.promise(() =>
+      sha256Hex(`${contributorHash}:${serializeCanonicalTelemetryPayload(payload)}`),
+    );
     const stored = toStoredBurst(
-      makeBurstId("b"),
-      contributor.contributor_hash,
-      false,
+      `b_${receipt}`,
+      contributorHash,
       finalStatus,
       receivedAt,
       canonicalBucketUtc,
@@ -148,12 +147,15 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
 
     // SQL partial unique index atomically enforces at most 1 accepted community vote per hour/slice.
     const insertOutcome = yield* store.insertBurst(stored);
-    if (insertOutcome === "hourly_vote_conflict") {
+    if (insertOutcome.kind === "replayed") {
+      finalStatus = insertOutcome.previousStatus;
+      finalReason = undefined;
+    } else if (insertOutcome.kind === "hourly_vote_conflict") {
       finalStatus = "outlier_excluded";
       finalReason = SYBIL_CAP_REASON;
     }
 
-    if (payload.end_ts >= lookbackIso) {
+    if (insertOutcome.kind !== "replayed" && payload.end_ts >= lookbackIso) {
       recentIntervals.push({
         machine_id: payload.machine_id,
         window_resets_at_bucket: canonicalResetsBucket,
@@ -176,89 +178,4 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
   }
 
   return { accepted, diagnostics, excluded, outcomes };
-});
-
-/**
- * Ingest an HMAC-SHA256 signed Canary benchmark submission (Layer-1 ground truth).
- * Enforces canonical payload serialization and atomic nonce deduplication so retries
- * never create duplicate canary runs toward the >=2 run nerf quorum.
- */
-export const ingestCanarySubmission = Effect.fn("Ingestion.ingestCanarySubmission")(function* (
-  rawBodyText: string,
-  nowMs?: number,
-) {
-  const submission = yield* decodeStrictCanaryJson(rawBodyText);
-  const secrets = yield* ApiSecrets;
-  const store = yield* BurstStore;
-
-  const currentMs = nowMs ?? Date.now();
-  const signedMs = Date.parse(submission.signed_at);
-  if (Number.isNaN(signedMs) || Math.abs(currentMs - signedMs) > CANARY_MAX_SKEW_MS) {
-    return yield* Effect.fail(
-      new AuthError({
-        code: "forbidden",
-        message: "Canary signature timestamp outside allowed 10-minute window.",
-      }),
-    );
-  }
-
-  const message = canonicalCanaryMessage(
-    submission.signed_at,
-    submission.nonce,
-    submission.prompt_id,
-    submission.cache_state,
-    submission.payload,
-  );
-  const valid = yield* Effect.promise(() =>
-    verifyCanarySignature(secrets.canarySigningSecret, message, submission.signature),
-  );
-  if (!valid) {
-    return yield* Effect.fail(
-      new AuthError({ code: "forbidden", message: "Invalid Canary HMAC-SHA256 signature." }),
-    );
-  }
-
-  const receivedAt = formatUtcIso(new Date(currentMs));
-  const canaryHash = yield* Effect.promise(() => sha256Hex(`canary:${submission.payload.machine_id}`));
-  const endMs = Date.parse(submission.payload.end_ts);
-  const resetsMs = Date.parse(submission.payload.window_resets_at_bucket);
-  const canonicalBucketUtc = Number.isNaN(endMs)
-    ? submission.payload.bucket_utc
-    : floorToUtcHourIso(new Date(endMs));
-  const canonicalResetsBucket = Number.isNaN(resetsMs)
-    ? submission.payload.window_resets_at_bucket
-    : floorToUtcHourIso(new Date(resetsMs));
-
-  const classified = classifyIncomingBurst(submission.payload, [], { isCanary: true });
-  const stored = toStoredBurst(
-    makeBurstId("c"),
-    canaryHash,
-    true,
-    classified.status,
-    receivedAt,
-    canonicalBucketUtc,
-    canonicalResetsBucket,
-    submission.payload,
-  );
-
-  const insertOutcome = yield* store.insertBurst(stored, { canaryNonce: submission.nonce });
-  if (insertOutcome === "canary_nonce_conflict") {
-    return yield* Effect.fail(
-      new AuthError({
-        code: "forbidden",
-        message: "Canary nonce has already been consumed.",
-      }),
-    );
-  }
-
-  return {
-    accepted: classified.status === "accepted" ? 1 : 0,
-    diagnostics: classified.status === "web_bleed_diagnostic" ? 1 : 0,
-    excluded: classified.status !== "accepted" && classified.status !== "web_bleed_diagnostic" ? 1 : 0,
-    outcomes: [
-      classified.reason !== undefined
-        ? { index: 0, status: classified.status, reason: classified.reason }
-        : { index: 0, status: classified.status },
-    ],
-  };
 });
