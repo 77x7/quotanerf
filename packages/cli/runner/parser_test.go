@@ -148,10 +148,30 @@ func TestAgyStatusPlan(t *testing.T) {
 			t.Fatalf("wrong plan for %s", tc.reset)
 		}
 	}
-	recordAgyPlan(dir, strings.NewReader(strings.Replace(input, "Google AI Pro", "Ultra", 1)))
+	recordAgyPlan(dir, strings.NewReader(strings.Replace(input, "Google AI Pro", "Google AI Ultra", 1)))
+	raw, err = os.ReadFile(filepath.Join(dir, "agy-plan.json"))
+	if err != nil || string(raw) != `{"tier":"google_ai_ultra_ambiguous","reset":"2027-01-02T00:00:00Z"}` {
+		t.Fatalf("expected ambiguous ultra marker, got: %s %v", raw, err)
+	}
+	usage := `{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":"2027-01-02T00:00:00Z"}]}]}}}`
+	if q := parseAgyUsageOutput([]byte(usage), "2027-01-01T00:00:00Z", "1.5.32", dir); len(q) != 1 || q[0].DetectedPlanTier != "" {
+		t.Fatalf("ambiguous ultra must not emit a guessed plan tier: %+v", q)
+	}
 	recordAgyPlan(dir, strings.NewReader(strings.Replace(input, "Google AI Pro", "Free", 1)))
 	if _, err := os.Stat(filepath.Join(dir, "agy-plan.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("stale plan after switch")
+	}
+
+	for _, tc := range []struct{ id, want string }{
+		{"g1-pro-tier", "google_ai_pro_20"},
+		{"g1-ultra-lite-tier", "google_ai_ultra_100"},
+		{"g1-ultra-tier", "google_ai_ultra_200"},
+		{"g1-free-tier", ""},
+	} {
+		payload := `{"userStatus":{"email":"private@example.com","userTier":{"id":"` + tc.id + `"}}}`
+		if got := parseAgyUserStatusTier([]byte(payload)); got != tc.want {
+			t.Fatalf("parseAgyUserStatusTier(%q) = %q, want %q", tc.id, got, tc.want)
+		}
 	}
 }
 

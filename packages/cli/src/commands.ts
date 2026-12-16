@@ -1,6 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { spawn } from "node:child_process";
-import { rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
+import path from "node:path";
 import { text as readStreamText } from "node:stream/consumers";
 import * as prompts from "@clack/prompts";
 import { Effect, Option, Schema } from "effect";
@@ -358,6 +359,49 @@ function reportScheduleFailure(io: CliIo) {
   io.stderr("Automatic checks couldn’t start. Run npx quotanerf sync for a single check, or retry npx quotanerf init --scheduler to set up 15-minute checks.");
 }
 
+async function maybeResolveAmbiguousAgyUltra(
+  paths: CliPaths,
+  config: CliConfig,
+  detected: readonly DetectedProviderCli[],
+  io: CliIo,
+): Promise<CliConfig> {
+  if (config.plan_tiers.antigravity !== undefined) return config;
+  if (!detected.some(d => d.provider === "antigravity" && (d.source === "cli" || d.source === "data_only"))) {
+    return config;
+  }
+  let storedTier: string | undefined;
+  try {
+    const raw = JSON.parse(await readFile(path.join(paths.dataDir, "agy-plan.json"), "utf8")) as { tier?: unknown };
+    if (typeof raw?.tier === "string") storedTier = raw.tier;
+  } catch {
+    return config;
+  }
+  if (storedTier !== "google_ai_ultra_ambiguous") return config;
+
+  if (!io.isTty) {
+    io.stdout("Antigravity reports \"Google AI Ultra\" without the price tier. Set yours with:");
+    io.stdout("  npx -y quotanerf share enable --provider antigravity --tier google_ai_ultra_100  (or google_ai_ultra_200)");
+    return config;
+  }
+
+  const picked = await prompts.select({
+    message: "Antigravity reports \"Google AI Ultra\". Which Ultra plan are you on?",
+    options: [
+      { value: "google_ai_ultra_100", label: "Google AI Ultra ($100 / 5x)" },
+      { value: "google_ai_ultra_200", label: "Google AI Ultra ($200 / 20x)" },
+      { value: "skip", label: "Skip for now" },
+    ],
+  });
+  if (prompts.isCancel(picked) || picked === "skip") return config;
+  return {
+    ...config,
+    plan_tiers: {
+      ...config.plan_tiers,
+      antigravity: picked as PlanTierType,
+    },
+  };
+}
+
 async function runShareCommand(
   paths: CliPaths,
   io: CliIo,
@@ -425,6 +469,9 @@ async function runShareCommand(
   };
   const detected = await detectInstalledClis(paths);
   showHarnesses(io, detected);
+  if (!options.provider && !options.tier) {
+    enabled = await maybeResolveAmbiguousAgyUltra(paths, enabled, detected, io);
+  }
   if ((!options.provider || options.provider === "claude") && hasClaude(detected)) {
     enabled = await configureClaude(paths, enabled, io);
   }

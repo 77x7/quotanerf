@@ -49,15 +49,23 @@ const AgyTranscriptLine = Schema.Struct({
 function googlePlan(label: string | null | undefined): PlanTier | undefined {
   switch (label?.trim().toLowerCase().replace(/[-_]/g, " ").replace(/\s+/g, " ")) {
     case "pro":
-    case "google ai pro": return "google_ai_pro_20";
+    case "google ai pro":
+    case "g1 pro":
+    case "g1 pro tier": return "google_ai_pro_20";
     case "ultra 100":
     case "ultra 5x":
+    case "ultra lite":
     case "google ai ultra 100":
-    case "google ai ultra 5x": return "google_ai_ultra_100";
+    case "google ai ultra 5x":
+    case "google ai ultra lite":
+    case "g1 ultra lite":
+    case "g1 ultra lite tier": return "google_ai_ultra_100";
     case "ultra 200":
     case "ultra 20x":
     case "google ai ultra 200":
-    case "google ai ultra 20x": return "google_ai_ultra_200";
+    case "google ai ultra 20x":
+    case "g1 ultra":
+    case "g1 ultra tier": return "google_ai_ultra_200";
     default: return undefined;
   }
 }

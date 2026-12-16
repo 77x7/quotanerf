@@ -4,15 +4,20 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -89,17 +94,24 @@ func mapAgyBucketWindow(lowerBucketID string) string {
 	return ""
 }
 
+const agyAmbiguousUltra = "google_ai_ultra_ambiguous"
+
 func agyTier(label string) string {
 	normalized := strings.Join(strings.Fields(strings.NewReplacer("-", " ", "_", " ").Replace(strings.ToLower(strings.TrimSpace(label)))), " ")
 	switch normalized {
-	case "pro", "google ai pro":
+	case "pro", "google ai pro", "g1 pro", "g1 pro tier":
 		return "google_ai_pro_20"
-	case "ultra 100", "ultra 5x", "google ai ultra 100", "google ai ultra 5x":
+	case "ultra 100", "ultra 5x", "ultra lite", "google ai ultra 100", "google ai ultra 5x", "google ai ultra lite", "g1 ultra lite", "g1 ultra lite tier":
 		return "google_ai_ultra_100"
-	case "ultra 200", "ultra 20x", "google ai ultra 200", "google ai ultra 20x":
+	case "ultra 200", "ultra 20x", "google ai ultra 200", "google ai ultra 20x", "g1 ultra", "g1 ultra tier":
 		return "google_ai_ultra_200"
 	}
 	return ""
+}
+
+func isAmbiguousAgyUltra(label string) bool {
+	normalized := strings.Join(strings.Fields(strings.NewReplacer("-", " ", "_", " ").Replace(strings.ToLower(strings.TrimSpace(label)))), " ")
+	return normalized == "ultra" || normalized == "google ai ultra"
 }
 
 type agyPlan struct {
@@ -121,6 +133,9 @@ func recordAgyPlan(dir string, input io.Reader) {
 		return
 	}
 	tier := agyTier(status.Plan)
+	if tier == "" && isAmbiguousAgyUltra(status.Plan) {
+		tier = agyAmbiguousUltra
+	}
 	weekly := status.Quota["gemini-weekly"]
 	reset := cmp.Or(weekly.ResetTime, weekly.CamelReset)
 	if tier == "" || reset == nil {
@@ -287,6 +302,165 @@ func resolveAgy() string {
 	return bin
 }
 
+var (
+	csrfFlagRe     = regexp.MustCompile(`--csrf_token(?:=|\s+)([^\s"']+)`)
+	listenPortRe   = regexp.MustCompile(`(?:127\.0\.0\.1|localhost|\[::1\]|\*):(\d+)\b`)
+	antigravityRe  = regexp.MustCompile(`(?i)antigravity`)
+)
+
+// parseAgyUserStatusTier extracts only userStatus.userTier.id from a local
+// Antigravity language_server GetUserStatus response. All personal fields are ignored.
+func parseAgyUserStatusTier(body []byte) string {
+	var resp struct {
+		UserStatus *struct {
+			UserTier *struct {
+				ID string `json:"id"`
+			} `json:"userTier"`
+		} `json:"userStatus"`
+	}
+	if json.Unmarshal(body, &resp) != nil || resp.UserStatus == nil || resp.UserStatus.UserTier == nil {
+		return ""
+	}
+	return agyTier(resp.UserStatus.UserTier.ID)
+}
+
+type localAgyServer struct {
+	pid  int
+	csrf string
+}
+
+func discoverLocalAgyServers(ctx context.Context) []localAgyServer {
+	var out []byte
+	var err error
+	if runtime.GOOS == "windows" {
+		ps := `Get-CimInstance Win32_Process -Filter "Name LIKE 'language_server%'" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`
+		out, err = backgroundCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps).Output()
+	} else {
+		out, err = backgroundCommand(ctx, "ps", "-ax", "-o", "pid=,command=").Output()
+	}
+	if err != nil {
+		return nil
+	}
+	var servers []localAgyServer
+	for _, line := range strings.Split(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || !strings.Contains(strings.ToLower(trimmed), "language_server") || !antigravityRe.MatchString(trimmed) {
+			continue
+		}
+		m := csrfFlagRe.FindStringSubmatch(trimmed)
+		if m == nil {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid <= 0 {
+			continue
+		}
+		servers = append(servers, localAgyServer{pid: pid, csrf: m[1]})
+	}
+	return servers
+}
+
+func listeningLocalPorts(ctx context.Context, pid int) []int {
+	var out []byte
+	var err error
+	if runtime.GOOS == "windows" {
+		ps := fmt.Sprintf(`Get-NetTCPConnection -OwningProcess %d -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort`, pid)
+		out, err = backgroundCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps).Output()
+		if err != nil {
+			return nil
+		}
+		var ports []int
+		for _, line := range strings.Split(string(out), "\n") {
+			if p, err := strconv.Atoi(strings.TrimSpace(line)); err == nil && p > 0 && p < 65536 && !slices.Contains(ports, p) {
+				ports = append(ports, p)
+			}
+		}
+		return ports
+	}
+	out, err = backgroundCommand(ctx, "lsof", "-nP", "-a", "-p", strconv.Itoa(pid), "-iTCP", "-sTCP:LISTEN").Output()
+	if err != nil && runtime.GOOS == "linux" {
+		out, err = backgroundCommand(ctx, "ss", "-tlnp").Output()
+		if err == nil {
+			pidTag := fmt.Sprintf("pid=%d,", pid)
+			var filtered []string
+			for _, line := range strings.Split(string(out), "\n") {
+				if strings.Contains(line, pidTag) {
+					filtered = append(filtered, line)
+				}
+			}
+			out = []byte(strings.Join(filtered, "\n"))
+		}
+	}
+	if err != nil {
+		return nil
+	}
+	var ports []int
+	for _, m := range listenPortRe.FindAllStringSubmatch(string(out), -1) {
+		if p, err := strconv.Atoi(m[1]); err == nil && p > 0 && p < 65536 && !slices.Contains(ports, p) {
+			ports = append(ports, p)
+		}
+	}
+	return ports
+}
+
+func queryLocalAgyUserStatus(ctx context.Context, client *http.Client, scheme string, port int, csrf string) string {
+	url := fmt.Sprintf("%s://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetUserStatus", scheme, port)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(`{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}`))
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	req.Header.Set("X-Codeium-Csrf-Token", csrf)
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return ""
+	}
+	return parseAgyUserStatusTier(body)
+}
+
+// probeAgyLocalServerTier queries an already-running local Antigravity
+// language_server on 127.0.0.1 to resolve userTier.id (e.g. g1-ultra-lite-tier
+// vs g1-ultra-tier) without reading OAuth tokens or making external network calls.
+func probeAgyLocalServerTier() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	servers := discoverLocalAgyServers(ctx)
+	if len(servers) == 0 {
+		return ""
+	}
+	// Localhost-only transport: Antigravity's local language_server uses a self-signed cert on 127.0.0.1.
+	client := &http.Client{
+		Timeout: 1200 * time.Millisecond,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // 127.0.0.1 loopback only
+		},
+	}
+	for _, srv := range servers {
+		for _, port := range listeningLocalPorts(ctx, srv.pid) {
+			if tier := queryLocalAgyUserStatus(ctx, client, "https", port, srv.csrf); tier != "" {
+				return tier
+			}
+			if tier := queryLocalAgyUserStatus(ctx, client, "http", port, srv.csrf); tier != "" {
+				return tier
+			}
+		}
+	}
+	return ""
+}
+
 // pollAgyUsageCli queries the local agy CLI for current quota usage and appends
 // settled samples to quotaFilePath. Absent or failing CLIs are ignored cleanly;
 // only safePath violations are returned as errors.
@@ -347,6 +521,13 @@ func pollAgyUsageCli(quotaFilePath string) error {
 	}
 
 	quotas := parseAgyUsageOutput(stdout, nowIso, cliVersion, filepath.Dir(quotaFilePath))
+	if len(quotas) > 0 && quotas[0].DetectedPlanTier == "" {
+		if tier := probeAgyLocalServerTier(); tier != "" {
+			for i := range quotas {
+				quotas[i].DetectedPlanTier = tier
+			}
+		}
+	}
 	return appendAgyQuotas(quotaFilePath, quotas)
 }
 
