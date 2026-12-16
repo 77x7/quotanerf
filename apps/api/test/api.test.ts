@@ -337,8 +337,13 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
           models: { [id]: { id, cost: { input, output: 5, cache_read: 0.1, cache_write: write } } },
         });
         res.end(JSON.stringify({
-          openai: vendor("gpt-5.3-codex-preview", indexPrice, 1.25),
-          anthropic: vendor("claude-test-5-1", 1, 1.25),
+          openai: {
+            models: {
+              ...vendor("gpt-5.3-codex-preview", indexPrice, 1.25).models,
+              ...vendor("gpt-6-sol", 2, 2.5).models,
+            },
+          },
+          anthropic: unavailable ? { models: {} } : vendor("claude-test-5-1", 1, 1.25),
           google: vendor("gemini-test", 1),
         }));
         return;
@@ -385,7 +390,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       const bootstrap = () => Effect.runPromise(bootstrapPrices("2026-12-08T01:00:00.000Z", pages).pipe(Effect.provide(layer)));
       unavailable = true;
       const partial = await bootstrap();
-      expect([...partial.latest.keys()]).toEqual(["codex:gpt-5.3-codex-preview", "antigravity:gemini-test"]);
+      expect([...partial.latest.keys()]).toEqual(["codex:gpt-5.3-codex-preview", "codex:gpt-6-sol", "antigravity:gemini-test"]);
       unavailable = false;
       expect(sqlite.db.prepare("SELECT count(*) AS n FROM price_revisions").get()).toEqual({ n: 1 });
       await check(8);
@@ -393,7 +398,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       const catalog = () => Effect.runPromise(buildMethodologyDocument().pipe(Effect.provide(layer)));
       const initial = await catalog();
       expect(initial.last_verified_prices?.map(p => p.model)).toEqual([
-        "gpt-5.3-codex-preview", "gemini-test", "claude-test-5-1",
+        "gpt-5.3-codex-preview", "gpt-6-sol", "gemini-test", "claude-test-5-1",
       ]);
       const trend = await Effect.runPromise(getTimeseries({
         provider: "codex", planTier: "pro_200", windowType: "5h", range: "7d",

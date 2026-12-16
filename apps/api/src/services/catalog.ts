@@ -98,9 +98,15 @@ function standardPrices(provider: Provider, page: string): Price[] {
 
 const Index = Schema.Record(Schema.String, Schema.Struct({ models: Schema.Record(Schema.String, Schema.Unknown) }));
 const Model = Schema.Struct({ id: Schema.String, cost: Schema.Struct({
-  input: Schema.Finite, output: Schema.Finite, cache_read: Schema.Finite,
-  cache_write: Schema.optionalKey(Schema.Finite), reasoning: Schema.optionalKey(Schema.Finite),
+  input: Schema.Finite, output: Schema.Finite,
+  cache_read: Schema.optionalKey(Schema.Finite),
+  cache_write: Schema.optionalKey(Schema.Finite),
+  reasoning: Schema.optionalKey(Schema.Finite),
 }) });
+
+function roundRate(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
 
 async function read(url: string) {
   const response = await fetch(url, { headers: { "Accept-Language": "en-US" }, redirect: "error", signal: AbortSignal.timeout(15000) });
@@ -111,21 +117,48 @@ async function read(url: string) {
 export async function verifiedPrices(urls: typeof sources = sources) {
   const index = Schema.decodeUnknownSync(Index)(await (await read(urls.index)).json());
   return Promise.allSettled(PROVIDERS.map(async provider => {
-    const page = await (await read(urls[provider])).text();
-    const candidates = standardPrices(provider, page);
-    const counts = new Map<string, number>();
-    for (const row of candidates) counts.set(row.model, (counts.get(row.model) ?? 0) + 1);
-    const verified = candidates.filter(row => {
-      if (counts.get(row.model) !== 1) return false;
-      const match = Schema.decodeUnknownOption(Model)(index[vendors[provider]]?.models[row.model]);
-      if (Option.isNone(match) || match.value.id !== row.model) return false;
+    const vendorModels = index[vendors[provider]]?.models ?? {};
+    // Try scraping the official vendor pricing page to cross-check flagship models,
+    // but do not drop older/non-flagship models that only appear in models.dev.
+    const pageCandidates = await read(urls[provider])
+      .then(res => res.text())
+      .then(page => standardPrices(provider, page))
+      .catch(() => [] as Price[]);
+    const pageByModel = new Map<string, Price>();
+    const pageCounts = new Map<string, number>();
+    for (const row of pageCandidates) {
+      pageCounts.set(row.model, (pageCounts.get(row.model) ?? 0) + 1);
+      pageByModel.set(row.model, row);
+    }
+
+    const verified: Price[] = [];
+    for (const [modelId, raw] of Object.entries(vendorModels)) {
+      const match = Schema.decodeUnknownOption(Model)(raw);
+      if (Option.isNone(match) || match.value.id !== modelId) continue;
       const cost = match.value.cost;
-      return row.inputPer1M > 0 && row.outputPer1M > 0 && row.cachedInputPer1M > 0 && row.cacheWritePer1M > 0 &&
-        row.inputPer1M === cost.input && row.outputPer1M === cost.output &&
-        row.cachedInputPer1M === cost.cache_read &&
-        row.cacheWritePer1M === (cost.cache_write ?? (provider === "antigravity" ? cost.input : NaN)) &&
-        row.reasoningPer1M === (cost.reasoning ?? cost.output);
-    });
+      if (!(cost.input > 0 && cost.output > 0)) continue;
+      const row: Price = {
+        provider,
+        model: modelId,
+        inputPer1M: cost.input,
+        outputPer1M: cost.output,
+        cachedInputPer1M: cost.cache_read !== undefined && cost.cache_read > 0 ? cost.cache_read : roundRate(cost.input * 0.1),
+        cacheWritePer1M: cost.cache_write !== undefined && cost.cache_write > 0 ? cost.cache_write : cost.input,
+        reasoningPer1M: cost.reasoning !== undefined && cost.reasoning > 0 ? cost.reasoning : cost.output,
+      };
+
+      // If the official vendor page also lists this model cleanly, require input/output agreement
+      // so transient index/page discrepancies don't overwrite frozen rates prematurely.
+      if (pageCounts.get(modelId) === 1) {
+        const official = pageByModel.get(modelId)!;
+        if (official.inputPer1M > 0 && official.outputPer1M > 0) {
+          if (official.inputPer1M !== row.inputPer1M || official.outputPer1M !== row.outputPer1M) {
+            continue;
+          }
+        }
+      }
+      verified.push(row);
+    }
     if (!verified.length) throw new Error("No matching standard rates");
     return verified;
   }));

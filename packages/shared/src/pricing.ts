@@ -67,9 +67,10 @@ for (const row of PRICING_TABLE) {
 }
 
 const EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh|max)$/;
+const DATE_SUFFIX = /-(?:\d{8}|\d{4}-\d{2}-\d{2})$/;
 
 export function normalizePricingModel(model: string): string {
-  return model.replace(EFFORT_SUFFIX, "");
+  return model.replace(EFFORT_SUFFIX, "").replace(DATE_SUFFIX, "");
 }
 
 export function resolveTokenPrices(provider: Provider, model: string) {
