@@ -322,7 +322,7 @@ export const FIXTURE_SUMMARIES: ReadonlyArray<ProviderTierSummary> = [
   },
   {
     provider: "antigravity",
-    plan_tier: "google_ai_ultra_250",
+    plan_tier: "google_ai_ultra_200",
     window_type: "5h",
     delta_vs_yesterday_pct: null,
     latest_community_q25_usd: 63.9,
@@ -366,7 +366,7 @@ export const FIXTURE_SUMMARIES: ReadonlyArray<ProviderTierSummary> = [
   },
   {
     provider: "antigravity",
-    plan_tier: "google_ai_ultra_250",
+    plan_tier: "google_ai_ultra_200",
     window_type: "7d",
     delta_vs_yesterday_pct: null,
     latest_community_q25_usd: 731.0,
@@ -641,7 +641,7 @@ export const PROVIDER_META = {
   antigravity: {
     name: "Antigravity",
     company: "Google",
-    defaultTier: "google_ai_ultra_250",
+    defaultTier: "google_ai_ultra_200",
     model3d: "/proto-3d/antigravity-3d.png",
     cliName: "agy",
     sourceNote: "agy usage --json + transcript counters",

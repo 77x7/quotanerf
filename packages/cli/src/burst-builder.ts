@@ -1,4 +1,5 @@
 import {
+  MAX_BURST_SPAN_MS,
   MIN_REPORT_DELTA,
   isPlanTierForProvider,
   floorToUtcHourIso,
@@ -216,10 +217,11 @@ function buildBurstsForWindow(
     if (current === undefined) continue;
 
     const planTier = intervalPlan(options.provider, options.planTier, anchor, current);
-    // Reset crossing, rolling decay (E_i > 0), or saturation (>=100%) breaks the anchor.
+    // Reset crossing, idle gap (>3h), rolling decay (E_i > 0), or saturation (>=100%) breaks the anchor.
     if (
       !planTier ||
       !sameReset(anchor, current) ||
+      current.timestamp_ms - anchor.timestamp_ms > MAX_BURST_SPAN_MS ||
       current.used_percent < anchor.used_percent ||
       current.used_percent >= 100
     ) {

@@ -5,7 +5,7 @@
       <img src="apps/web/public/proto-brand/quotanerf-horizontal.svg" width="360" alt="quotanerf">
     </picture>
   </a>
-  <p>track how much work you get out of 1% of your codex, claude code or antigravity quota over time.</p>
+  <p>see how far 1% of your quota goes in codex, claude code and antigravity.</p>
   <a href="https://www.npmjs.com/package/quotanerf">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/npm/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=dark">
@@ -34,31 +34,31 @@
 
 ## did they nerf my plan or did i just use it more?
 
-hitting your limit by lunch feels pretty conclusive until you remember you spent the morning feeding an entire repo to a different model.
+i kept seeing people say they were hitting their limits sooner. i wanted to know if the same amount of work was eating up more of their quota.
 
-[quotanerf](https://quotanerf.micr.dev) looks at how many tokens you used between two quota readings. if the same kind of work starts costing more of your quota, you can see when that changed and whether other people on the same plan saw it too.
+quotanerf counts how many tokens you used between two quota readings. the [charts](https://quotanerf.micr.dev) show how that changes over time. you can read them without installing anything.
 
-you can [check the charts](https://quotanerf.micr.dev) without installing anything.
+## what leaves my machine?
 
-## see what you'd share
+run this to see exactly what quotanerf would send. it won't upload anything.
 
 ```sh
 npx -y quotanerf --dry-run
 ```
 
-this prints the reports the collector can build from your local logs without uploading them. an empty list usually means it hasn't seen enough quota movement on a known plan yet.
+if the list is empty, check whether quotanerf recognized your plan and saw your quota change.
 
-reports include the provider, plan, model, effort, cli version, timing, token counts, turns and quota change. a random installation id and a signing key let the server recognize repeat reports from the same install. your private key, prompts, code, file names and credentials stay on your machine.
+each report includes your provider, plan, model, effort setting, cli version, session times, token counts, number of turns and how much quota you used. quotanerf signs each report locally. the server can link reports from the same install using a random id and the public key.
 
-## contribute your usage
+your prompts, code, file names, credentials and private key stay on your machine.
+
+## share your usage
 
 ```sh
 npx -y quotanerf share enable
 ```
 
-this runs a check right away and schedules another every 15 minutes on windows, macos or linux. the collector exits between checks. while sharing is on, it checks daily for signed updates. add `--updates off` during setup to skip them.
-
-if you use claude code, setup wraps your status line and keeps your existing command. when quota readings are missing, the collector can open claude in safe mode to read `/usage`. it can grant persistent trust to a new, empty private folder it creates for this check. claude can use extra memory and run managed hooks. antigravity setup can also add a status line reader if you don't have a custom one.
+on windows, macos and linux, quotanerf checks your logs once at setup and every 15 minutes after that. it exits between checks. while sharing is on, it checks for signed updates once a day. add `--updates off` to the command above to skip update checks.
 
 | what you want to do | command |
 | --- | --- |
@@ -67,13 +67,19 @@ if you use claude code, setup wraps your status line and keeps your existing com
 | pause sharing | `npx -y quotanerf share disable` |
 | remove the collector and its hooks | `npx -y quotanerf uninstall` |
 
-see the [cli guide](packages/cli/README.md) for provider setup and update settings.
+### what changes in my cli?
+
+claude code keeps your existing status line command. quotanerf wraps it to read quota percentages. if they're missing, quotanerf can launch claude in safe mode and read `/usage`. it can approve claude's folder trust prompt only for a new, empty private folder it creates. that trust persists. launching claude can use extra memory and run managed hooks.
+
+for antigravity, quotanerf can add a status line reader if you don't already have a custom one. the [cli guide](packages/cli/README.md) covers setup and updates.
 
 ## reading the charts
 
-say the same workload used to take 2% of your quota and now takes 3%. that's 50% more quota for the same work. to make different sessions comparable, quotanerf estimates how much of a fixed coding workload fits in a full window and prices it at frozen api rates. the dollar figure is an estimate, not a bill. here's [the math](docs/methodology.md).
+if the same job used to take 2% of your quota and now takes 3%, you're spending 50% more quota on it. you'd fit about a third fewer of those jobs into a full window.
 
-a report can show up in the count before there's anything to compare it with. comparisons need older and newer readings for the same plan, model, effort and quota window. two machines on one account can also spend the same quota, so two installs don't necessarily mean two independent subscriptions.
+the dollar figure estimates what that full window of work would cost through the api. quotanerf uses a fixed mix of token types and holds api prices constant so a price change alone can't move the chart. [here's the math](docs/methodology.md).
+
+the report count can go up before the chart moves. a comparison needs older and newer readings from the same install with the same plan, model, effort setting and quota window. if you use one account on two machines, those count as two installs even though they share a quota.
 
 ## run it locally
 
@@ -86,8 +92,10 @@ pnpm dev:api
 
 in another terminal, run `pnpm dev:web` and open [localhost:5173](http://localhost:5173). the api runs on port 8787 with sample data in memory. set `QUOTANERF_NO_SEED=1` for an empty database or `QUOTANERF_DB_PATH` to keep a local sqlite file between runs.
 
-the [collector](packages/cli), [report schemas and estimates](packages/shared), [api](apps/api) and [dashboard](apps/web) live in this repo. see [contributing](CONTRIBUTING.md), [self-hosting](docs/self-hosting.md) and [reporting a security issue](SECURITY.md).
+the [collector](packages/cli) and [api](apps/api) share the [report format and estimation code](packages/shared). the [dashboard](apps/web) reads the results from the api.
+
+[contributing](CONTRIBUTING.md) · [self-hosting](docs/self-hosting.md) · [report a security issue](SECURITY.md)
 
 ## license
 
-[mit](LICENSE) for the project code. the mit license excludes the bundled fonts. adapter mono and neue haas unica are included with permission and remain subject to their respective licenses. see the [ibm](apps/web/public/fonts/ibm-ofl.txt) and [newsreader](apps/web/public/fonts/newsreader-ofl.txt) notices.
+the code uses the [mit license](LICENSE). the fonts have separate licenses. adapter mono and neue haas unica are included with permission. see the notices for [ibm](apps/web/public/fonts/ibm-ofl.txt) and [newsreader](apps/web/public/fonts/newsreader-ofl.txt).

@@ -90,11 +90,14 @@ func mapAgyBucketWindow(lowerBucketID string) string {
 }
 
 func agyTier(label string) string {
-	switch strings.NewReplacer("-", " ", "_", " ").Replace(strings.ToLower(strings.TrimSpace(label))) {
+	normalized := strings.Join(strings.Fields(strings.NewReplacer("-", " ", "_", " ").Replace(strings.ToLower(strings.TrimSpace(label)))), " ")
+	switch normalized {
 	case "pro", "google ai pro":
 		return "google_ai_pro_20"
-	case "ultra", "google ai ultra":
-		return "google_ai_ultra_250"
+	case "ultra 100", "ultra 5x", "google ai ultra 100", "google ai ultra 5x":
+		return "google_ai_ultra_100"
+	case "ultra 200", "ultra 20x", "google ai ultra 200", "google ai ultra 20x":
+		return "google_ai_ultra_200"
 	}
 	return ""
 }

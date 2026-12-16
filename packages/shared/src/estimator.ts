@@ -151,21 +151,26 @@ function prepareDataset(
   const targets = new Float64Array(n);
   const ratios = new Float64Array(n);
 
+  const ref = resolveTokenPrices(provider, REFERENCE_WORKLOADS[provider].referenceModel)!;
+  const priceScale = (rate: number, refRate: number) => (refRate > 0 ? rate / refRate : 1);
+
   for (let i = 0; i < n; i++) {
     const obs = valid[i];
     if (obs === undefined) continue;
+    const obsRates = obs.rates ?? resolveTokenPrices(provider, obs.model)!;
     const base = i * FEATURE_COUNT;
-    features[base] = obs.delta_input_tokens / 1_000_000;
-    features[base + 1] = obs.delta_cached_tokens / 1_000_000;
-    features[base + 2] = (obs.delta_cache_write_tokens ?? 0) / 1_000_000;
-    features[base + 3] = obs.delta_output_tokens / 1_000_000;
-    features[base + 4] = obs.delta_reasoning_tokens / 1_000_000;
+    // Scale raw tokens into reference-model-equivalent millions so mixed-price models
+    // (e.g. gpt-6.3-astra vs gpt-5.3-codex) share one consistent $/quota basis.
+    features[base] = (obs.delta_input_tokens / 1_000_000) * priceScale(obsRates.inputPer1M, ref.inputPer1M);
+    features[base + 1] = (obs.delta_cached_tokens / 1_000_000) * priceScale(obsRates.cachedInputPer1M, ref.cachedInputPer1M);
+    features[base + 2] = ((obs.delta_cache_write_tokens ?? 0) / 1_000_000) * priceScale(obsRates.cacheWritePer1M, ref.cacheWritePer1M);
+    features[base + 3] = (obs.delta_output_tokens / 1_000_000) * priceScale(obsRates.outputPer1M, ref.outputPer1M);
+    features[base + 4] = (obs.delta_reasoning_tokens / 1_000_000) * priceScale(obsRates.reasoningPer1M, ref.reasoningPer1M);
     targets[i] = obs.delta_pct;
-    const usd = computeTokenUsd(obs, obs.rates ?? resolveTokenPrices(provider, obs.model)!);
+    const usd = computeTokenUsd(obs, obsRates);
     ratios[i] = usd > 1e-6 ? obs.delta_pct / usd : 0;
   }
 
-  const ref = resolveTokenPrices(provider, REFERENCE_WORKLOADS[provider].referenceModel)!;
   return {
     valid,
     features,

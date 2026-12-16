@@ -31,11 +31,11 @@ type claudeStatus struct {
 func (a claudeStatus) tier() string {
 	switch strings.ToLower(a.Subscription) {
 	case "team":
-		return "claude_team"
+		return "claude_max_100"
 	case "pro":
 		return "claude_pro_20"
 	case "ultra":
-		return "claude_ultra"
+		return "claude_max_200"
 	case "max":
 		switch a.Plan {
 		case "max_5x":

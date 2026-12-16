@@ -58,9 +58,9 @@ export function claudePlanFromStatus(text: string): PlanTier | undefined {
   if (Option.isNone(decoded) || !decoded.value.loggedIn) return undefined;
   const { subscriptionType, planTier } = decoded.value;
   switch (subscriptionType?.toLowerCase()) {
-    case "team": return "claude_team";
+    case "team": return "claude_max_100";
     case "pro": return "claude_pro_20";
-    case "ultra": return "claude_ultra";
+    case "ultra": return "claude_max_200";
     case "max":
       if (planTier === "max_5x") return "claude_max_100";
       if (planTier === "max_20x") return "claude_max_200";

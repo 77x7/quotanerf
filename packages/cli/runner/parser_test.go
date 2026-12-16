@@ -23,12 +23,12 @@ func TestClaudeUsageScreen(t *testing.T) {
  Current week (Fable)
  99% used
  Resets Jan 3, 5pm (UTC)`
-	got := parseClaudeUsage(screen, "claude_team", now)
+	got := parseClaudeUsage(screen, "claude_max_100", now)
 	if len(got) != 2 || got[0].UsedPercent != 80 || got[1].UsedPercent != 31 || !strings.HasPrefix(got[0].ResetsAtIso, "2027-01-01T01:15") || !strings.HasPrefix(got[1].ResetsAtIso, "2027-01-03T17:00") {
 		t.Fatal(got)
 	}
 	for _, bad := range []string{"Current session\n5% used", "Current session\n150% used\nResets 1am (UTC)", "Current week (Opus)\n4% used\nResets Jan 2, 1pm (UTC)", "Current week\n9% used\nResets Jan 2, 1pm (PST)"} {
-		if len(parseClaudeUsage(bad, "claude_team", now)) != 0 {
+		if len(parseClaudeUsage(bad, "claude_max_100", now)) != 0 {
 			t.Fatal(bad)
 		}
 	}

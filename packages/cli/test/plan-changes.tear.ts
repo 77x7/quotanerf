@@ -14,7 +14,7 @@ const collector = host<Session, Reading, string[], number>({
     const result = buildSettledBurstsWithCarryover({
       provider: "codex",
       machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
-      planTier: reading.manual ? "team" : undefined,
+      planTier: reading.manual ? "pro_200" : undefined,
       turns: [],
       quotas: [...session.anchors, {
         provider: "codex",
@@ -46,7 +46,7 @@ export default test<Reading, Model, { collector: typeof collector }>({
     ];
   },
   act(w, reading) {
-    const plan = reading.manual ? "team" : reading.plan === w.state.last ? reading.plan : null;
+    const plan = reading.manual ? "pro_200" : reading.plan === w.state.last ? reading.plan : null;
     w.state.expected = w.state.count > 0 && plan ? [plan] : [];
     w.state.last = reading.plan;
     w.state.count++;

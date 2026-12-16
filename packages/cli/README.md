@@ -8,7 +8,7 @@ Setup lists Codex, Claude Code and Antigravity. If agy is missing from PATH, set
 
 QuotaNerf reads Codex plan labels from quota events, Claude plans from local CLI status and Antigravity plans from usage or its interactive status line. If you have no custom Antigravity status line, setup adds a silent local reader alongside the default display. It saves only the normalized plan and weekly reset time, and uses that plan only for matching, unexpired quota windows. It discards the rest of the status payload, including email. Open the interactive Antigravity CLI once per weekly window if your editor does not run status lines. Uninstall removes the reader. It skips unknown plans and intervals spanning a change. It never uploads account status output.
 
-To override a missing label, run `npx quotanerf share enable --provider antigravity --tier google_ai_pro_20` for Google AI Pro or use `google_ai_ultra_250` for AI Ultra. Replace the tier with `auto` to clear the override.
+To override a missing label, run `npx quotanerf share enable --provider antigravity --tier google_ai_pro_20` for Google AI Pro, `google_ai_ultra_100` for AI Ultra ($100), or `google_ai_ultra_200` for AI Ultra ($200). Replace the tier with `auto` to clear the override.
 
 ## Checking collection
 

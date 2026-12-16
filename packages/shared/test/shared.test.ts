@@ -374,5 +374,37 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
       [],
     );
     expect(mismatchedBucket.status).toBe("monotonicity_rejected");
+
+    // Mixed-price models delivering the same $/window must estimate the same implied value.
+    const astraRates = { inputPer1M: 8, cachedInputPer1M: 0.8, cacheWritePer1M: 8, outputPer1M: 40, reasoningPer1M: 40 };
+    const codexObs: Array<QuotaObservation> = Array.from({ length: 10 }, (_, i) => ({
+      contributor_hash: `u-${i}`,
+      model: "gpt-6.3-astra",
+      rates: astraRates,
+      delta_pct: 2,
+      // $10.00 of API value for 2% => $500/window
+      delta_input_tokens: 250_000, // $2.00
+      delta_cached_tokens: 5_000_000, // $4.00
+      delta_output_tokens: 100_000, // $4.00
+      delta_reasoning_tokens: 0,
+    }));
+    const est = estimateWindowValue(codexObs, "codex", { bootstrapSamples: 20, seed: 7 });
+    expect(est).not.toBeNull();
+    expect(est!.q25Usd).toBeGreaterThan(450);
+    expect(est!.q25Usd).toBeLessThan(550);
+
+    // Surprise mid-week 7d reset without moving resets_at should allow cumulative >105% up to 210%.
+    const postReset7d = classifyIncomingBurst(
+      makePayload({ window_type: "7d", delta_pct: 40 }),
+      [{
+        machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+        window_resets_at_bucket: "2026-12-15T19:00:00Z",
+        start_ts: "2026-12-13T10:00:00Z",
+        end_ts: "2026-12-13T11:00:00Z",
+        delta_pct: 95,
+        status: "accepted",
+      }],
+    );
+    expect(postReset7d.status).toBe("accepted");
   });
 });

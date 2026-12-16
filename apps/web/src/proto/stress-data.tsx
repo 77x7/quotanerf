@@ -23,8 +23,8 @@ const worst: ProviderTierSummary[] = [
     if (i === 2) return { ...row, latest_community_q25_usd: 0.03, baseline_7d_usd: 0.03 };
     return row;
   }),
-  { ...first, plan_tier: "claude_ultra", ...missing },
-  { ...first, provider: "codex", plan_tier: "team", ...missing },
+  { ...first, plan_tier: "claude_pro_20", ...missing },
+  { ...first, provider: "codex", plan_tier: "plus_20", ...missing },
 ];
 
 const missingTiers = new Set(worst.filter(row => row.unique_contributors_7d === 0).map(row => row.plan_tier));

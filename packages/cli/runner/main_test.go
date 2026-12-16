@@ -91,7 +91,7 @@ func TestNoCredentialReads(t *testing.T) {
 func TestPlanChangeBetweenScans(t *testing.T) {
 	var s State
 	c := Config{MachineID: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"}
-	for i, plan := range []string{"claude_team", "", "claude_pro_20", "claude_team", "claude_team", ""} {
+	for i, plan := range []string{"claude_max_200", "", "claude_pro_20", "claude_max_200", "claude_max_200", ""} {
 		if i == 5 {
 			c.PlanTiers = map[string]string{"claude": "claude_max_100"}
 		}
@@ -100,7 +100,7 @@ func TestPlanChangeBetweenScans(t *testing.T) {
 			t.Fatalf("unexpected report count after reading %d: %d", i, len(s.PendingUploads))
 		}
 	}
-	if s.PendingUploads[0].Payload.PlanTier != "claude_team" || s.PendingUploads[1].Payload.PlanTier != "claude_max_100" {
+	if s.PendingUploads[0].Payload.PlanTier != "claude_max_200" || s.PendingUploads[1].Payload.PlanTier != "claude_max_100" {
 		t.Fatal("wrong plan")
 	}
 }

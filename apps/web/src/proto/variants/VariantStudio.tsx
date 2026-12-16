@@ -2,17 +2,19 @@ import { fetchMethodology, fetchSnapshots, snapshotDownloadUrl } from "../../api
 import { animate, stagger } from "animejs";
 import { flushSync } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type {
-  DashboardSummaryResponse,
-  PlanTier,
-  Provider,
-  ProviderTierSummary,
-  TimeRange,
-  WindowType,
+import {
+  getPlanTiersForProvider,
+  type DashboardSummaryResponse,
+  type MethodologyResponse,
+  type PlanTier,
+  type Provider,
+  type ProviderTierSummary,
+  type TimeRange,
+  type TimeseriesResponse,
+  type WindowType,
 } from "@quotanerf/shared";
 import { PROVIDER_META } from "../fixtureData.ts";
 import type { studioData } from "../demo.ts";
-import type { MethodologyResponse, TimeseriesResponse } from "@quotanerf/shared";
 import { useLiveCharts } from "../../live.ts";
 import {
   CollapseIcon,
@@ -828,25 +830,31 @@ export function VariantStudio(props: StudioProps) {
 
                 {showTierPicker && (
                   <div className="qn-tier-strip mt-3 flex flex-wrap justify-center gap-2">
-                    {providerRows.map((row) => {
-                      const sel = row === activeSummary;
-                      const rm = getConsistentMetrics(row);
+                    {getPlanTiersForProvider(selectedProvider)
+                      .filter((meta) => meta.tier !== "pro_500" || summaries.some((s) => s.plan_tier === "pro_500"))
+                      .map((meta) => {
+                      const row = providerRows.find((r) => r.plan_tier === meta.tier);
+                      const sel = meta.tier === selectedTier;
+                      const rm = row ? getConsistentMetrics(row) : null;
                       return (
                         <button
-                          key={row.plan_tier}
+                          key={meta.tier}
                           type="button"
                           aria-pressed={sel}
-                          onClick={() => setSelectedTier(row.plan_tier)}
+                          onClick={() => setSelectedTier(meta.tier)}
                           className="qn-plan-row inline-flex min-h-[32px] cursor-pointer items-center gap-2 rounded-[5px] border-0 px-2.5 text-[13px]"
                         >
                           <span style={{ fontWeight: sel ? 500 : 400 }}>
-                            {shortTierLabel(row.plan_tier)}
+                            {shortTierLabel(meta.tier)}
                           </span>
                           <span
                             className="font-adapter-mono text-[11.5px]"
-                            style={{ color: deltaColor(row.alert_severity), letterSpacing: "0em" }}
+                            style={{
+                              color: row ? deltaColor(row.alert_severity) : "var(--qn-ink-muted)",
+                              letterSpacing: "0em",
+                            }}
                           >
-                            {fmtDeltaWhole(rm.changePct)}
+                            {rm ? fmtDeltaWhole(rm.changePct) : "-"}
                           </span>
                         </button>
                       );
@@ -931,61 +939,71 @@ export function VariantStudio(props: StudioProps) {
                   ))}
                 </div>
               </div>
-              <PlanHeading state={request} empty={summariesForWindow.length === 0} />
-              <div className="flex flex-col gap-5">
-                {PROVIDERS.map((provider) => {
-                  const rows = summariesForWindow.filter((s) => s.provider === provider);
-                  if (rows.length === 0) return null;
-                  return (
+              <PlanHeading state={request} empty={false} />
+              {request.status === "ready" && (
+                <div className="flex flex-col gap-5">
+                  {PROVIDERS.map((provider) => (
                     <div key={provider}>
                       <div className="mb-1.5 text-[13px]" style={{ color: "var(--qn-ink-muted)" }}>
                         {PROVIDER_META[provider].name}
                       </div>
                       <div className="flex flex-col gap-0.5">
-                        {rows.map((row) => {
-                          const selected = row === activeSummary;
-                          const { currentUsd, changePct } = getConsistentMetrics(row);
-                          const weekly = fmtDeltaWhole(changePct);
-                          const daily = fmtDeltaWhole(live ? row.delta_vs_yesterday_pct : props.data.yesterday(row));
+                        {getPlanTiersForProvider(provider)
+                          .filter((meta) => meta.tier !== "pro_500" || summaries.some((s) => s.plan_tier === "pro_500"))
+                          .map((meta) => {
+                          const row = summariesForWindow.find(
+                            (s) => s.provider === provider && s.plan_tier === meta.tier,
+                          );
+                          const selected = provider === selectedProvider && meta.tier === selectedTier;
+                          const metrics = row ? getConsistentMetrics(row) : null;
+                          const weekly = metrics ? fmtDeltaWhole(metrics.changePct) : "-";
+                          const daily = row
+                            ? fmtDeltaWhole(live ? row.delta_vs_yesterday_pct : props.data.yesterday(row))
+                            : "-";
+                          const nowVal = metrics ? fmtUsdCompact(metrics.currentUsd) : "-";
                           return (
                             <button
-                              key={`${row.provider}:${row.plan_tier}`}
+                              key={`${provider}:${meta.tier}`}
                               type="button"
                               aria-pressed={selected}
-                              onClick={() => selectTier(row.provider, row.plan_tier)}
+                              onClick={() => selectTier(provider, meta.tier)}
                               className="qn-plan-row qn-plan-grid -mx-2.5 min-h-[38px] cursor-pointer rounded-[5px] px-2.5 text-[13px]"
                             >
                               <span
                                 className="text-left leading-tight"
                                 style={{ fontWeight: selected ? 500 : 400 }}
                               >
-                                {shortTierLabel(row.plan_tier)}
+                                {shortTierLabel(meta.tier)}
                               </span>
 
                               <span
                                 className="font-adapter-mono"
-                                aria-label={`${daily} vs. yesterday`}
+                                style={row ? undefined : { color: "var(--qn-ink-muted)" }}
+                                aria-label={row ? `${daily} vs. yesterday` : "No data vs. yesterday"}
                               >
                                 {daily}
                               </span>
                               <span
                                 className="font-adapter-mono"
-                                style={{ color: deltaColor(row.alert_severity) }}
-                                aria-label={`${weekly} vs. last week`}
+                                style={{ color: row ? deltaColor(row.alert_severity) : "var(--qn-ink-muted)" }}
+                                aria-label={row ? `${weekly} vs. last week` : "No data vs. last week"}
                               >
                                 {weekly}
                               </span>
-                              <span className="font-adapter-mono qn-plan-usd">
-                                {fmtUsdCompact(currentUsd)}
+                              <span
+                                className="font-adapter-mono qn-plan-usd"
+                                style={row ? undefined : { color: "var(--qn-ink-muted)" }}
+                              >
+                                {nowVal}
                               </span>
                             </button>
                           );
                         })}
                       </div>
                     </div>
-                  );
-                })}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {request.status === "ready" && request.activity && (

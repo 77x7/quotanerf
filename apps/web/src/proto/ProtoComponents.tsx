@@ -13,24 +13,23 @@ import { SAMPLE_DRY_RUN_JSON } from "./fixtureData.ts";
 export function shortTierLabel(tier: string): string {
   switch (tier) {
     case "claude_max_200":
-      return "Max 20x ($200)";
+      return "Ultra ($200)";
     case "claude_max_100":
-      return "Max 5x ($100)";
+      return "Max ($100)";
     case "claude_pro_20":
       return "Pro ($20)";
-    case "claude_ultra":
-      return "Ultra";
-    case "claude_team":
-    case "team":
-      return "Team";
     case "pro_100":
       return "Pro ($100)";
+    case "pro_500":
+      return "Pro ($500)";
     case "pro_200":
       return "Pro ($200)";
     case "plus_20":
       return "Plus ($20)";
-    case "google_ai_ultra_250":
-      return "AI Ultra ($250)";
+    case "google_ai_ultra_200":
+      return "AI Ultra ($200)";
+    case "google_ai_ultra_100":
+      return "AI Ultra ($100)";
     case "google_ai_pro_20":
       return "AI Pro ($20)";
     default:
@@ -46,16 +45,16 @@ export function countLabel(count: number, noun: string) {
 }
 
 export function fmtUsd(v: number | null): string {
-  return v !== null ? dollars.format(v) : "–";
+  return v !== null ? dollars.format(v) : "-";
 }
 
 export function fmtUsdCompact(v: number | null): string {
-  if (v === null) return "–";
+  if (v === null) return "-";
   return v > 0 && v < 1 ? fmtUsd(v) : wholeDollars.format(v);
 }
 
 export function fmtDeltaWhole(v: number | null): string {
-  if (v === null) return "–";
+  if (v === null) return "-";
   const rounded = Math.round(v);
   if (rounded === 0) return "0%";
   return `${rounded > 0 ? "+" : "−"}${Math.abs(rounded)}%`;

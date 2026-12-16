@@ -8,14 +8,13 @@ export const PLAN_TIERS = [
   "plus_20",
   "pro_100",
   "pro_200",
-  "team",
+  "pro_500",
   "claude_pro_20",
   "claude_max_100",
   "claude_max_200",
-  "claude_ultra",
-  "claude_team",
   "google_ai_pro_20",
-  "google_ai_ultra_250",
+  "google_ai_ultra_100",
+  "google_ai_ultra_200",
 ] as const;
 export const PlanTier = Schema.Literals(PLAN_TIERS);
 export type PlanTier = typeof PlanTier.Type;
@@ -31,14 +30,13 @@ export const PLAN_TIER_CATALOG: ReadonlyArray<PlanTierMeta> = [
   { tier: "plus_20", provider: "codex", label: "Codex Plus ($20)", monthlyUsd: 20 },
   { tier: "pro_100", provider: "codex", label: "Codex Pro ($100)", monthlyUsd: 100 },
   { tier: "pro_200", provider: "codex", label: "Codex Pro ($200)", monthlyUsd: 200 },
-  { tier: "team", provider: "codex", label: "Codex Team", monthlyUsd: 30 },
+  { tier: "pro_500", provider: "codex", label: "Codex Pro ($500)", monthlyUsd: 500 },
   { tier: "claude_pro_20", provider: "claude", label: "Claude Pro ($20)", monthlyUsd: 20 },
-  { tier: "claude_max_100", provider: "claude", label: "Claude Max 5x ($100)", monthlyUsd: 100 },
-  { tier: "claude_max_200", provider: "claude", label: "Claude Max 20x ($200)", monthlyUsd: 200 },
-  { tier: "claude_team", provider: "claude", label: "Claude Team", monthlyUsd: null },
-  { tier: "claude_ultra", provider: "claude", label: "Claude Ultra", monthlyUsd: 200 },
+  { tier: "claude_max_100", provider: "claude", label: "Claude Max ($100)", monthlyUsd: 100 },
+  { tier: "claude_max_200", provider: "claude", label: "Claude Ultra ($200)", monthlyUsd: 200 },
   { tier: "google_ai_pro_20", provider: "antigravity", label: "Google AI Pro ($20)", monthlyUsd: 20 },
-  { tier: "google_ai_ultra_250", provider: "antigravity", label: "Google AI Ultra ($250)", monthlyUsd: 250 },
+  { tier: "google_ai_ultra_100", provider: "antigravity", label: "Google AI Ultra ($100)", monthlyUsd: 100 },
+  { tier: "google_ai_ultra_200", provider: "antigravity", label: "Google AI Ultra ($200)", monthlyUsd: 200 },
 ];
 
 export const WINDOW_TYPES = ["5h", "7d"] as const;

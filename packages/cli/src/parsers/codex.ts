@@ -89,9 +89,15 @@ function mapCodexPlanType(raw: string | null | undefined): PlanTier | undefined 
     case "pro-lite":
     case "pro lite":
     case "prolite": return "pro_100";
+    case "pro_500":
+    case "pro-500":
+    case "pro 500":
+    case "pro500":
+    case "pro_max":
+    case "promax": return "pro_500";
     case "pro": return "pro_200";
     case "team":
-    case "business": return "team";
+    case "business": return "plus_20";
     case "plus": return "plus_20";
     default: return undefined;
   }

@@ -10,9 +10,9 @@ import (
 // Keep these rules in sync with burst-builder.ts. The benchmark compares both
 // implementations on the same input before reporting any memory measurements.
 var providerPlans = map[string][]string{
-	"codex":       {"plus_20", "pro_100", "pro_200", "team"},
-	"claude":      {"claude_pro_20", "claude_max_100", "claude_max_200", "claude_ultra", "claude_team"},
-	"antigravity": {"google_ai_pro_20", "google_ai_ultra_250"},
+	"codex":       {"plus_20", "pro_100", "pro_200", "pro_500"},
+	"claude":      {"claude_pro_20", "claude_max_100", "claude_max_200"},
+	"antigravity": {"google_ai_pro_20", "google_ai_ultra_100", "google_ai_ultra_200"},
 }
 
 func makeReport(c Config, tier string, a, b Quota, delta float64, turns []Turn) Report {
@@ -99,7 +99,8 @@ func (s *State) settle(c Config, fresh []Turn, readings []Quota) {
 				}
 				override := c.PlanTiers[provider]
 				tier := cmp.Or(override, q.DetectedPlanTier)
-				if !slices.Contains(providerPlans[provider], tier) || (override == "" && anchor.DetectedPlanTier != q.DetectedPlanTier) || anchor.Provider == "" || !sameReset(anchor, q) || q.UsedPercent < anchor.UsedPercent || q.UsedPercent >= 100 {
+				const maxBurstSpanMs = 3 * 60 * 60 * 1000
+				if !slices.Contains(providerPlans[provider], tier) || (override == "" && anchor.DetectedPlanTier != q.DetectedPlanTier) || anchor.Provider == "" || !sameReset(anchor, q) || q.TimestampMs-anchor.TimestampMs > maxBurstSpanMs || q.UsedPercent < anchor.UsedPercent || q.UsedPercent >= 100 {
 					anchor = q
 					continue
 				}

@@ -17,9 +17,9 @@ export interface BurstClassification {
 }
 
 export const MIN_REPORT_DELTA = { "5h": 2, "7d": 1 } as const;
-const MAX_5H_BURST_MS = 6 * 60 * 60 * 1000;
-const MAX_7D_BURST_MS = 48 * 60 * 60 * 1000;
-const MAX_WINDOW_CUMULATIVE_PCT = 105;
+export const MAX_BURST_SPAN_MS = 3 * 60 * 60 * 1000;
+// Allow a full surprise mid-week provider reset on 7d windows without rejecting valid post-reset bursts.
+const MAX_WINDOW_CUMULATIVE_PCT = { "5h": 105, "7d": 210 } as const;
 
 /**
  * Exact half-open interval overlap check across machines for the same contributor.
@@ -61,9 +61,8 @@ export function classifyIncomingBurst(
     return { status: "monotonicity_rejected", reason: "end_ts precedes start_ts" };
   }
 
-  const maxSpan = incoming.window_type === "5h" ? MAX_5H_BURST_MS : MAX_7D_BURST_MS;
-  if (endMs - startMs > maxSpan) {
-    return { status: "monotonicity_rejected", reason: "burst interval exceeds window span" };
+  if (endMs - startMs > MAX_BURST_SPAN_MS) {
+    return { status: "monotonicity_rejected", reason: "burst interval exceeds max contiguous span" };
   }
 
   const canonicalBucket = floorToUtcHourIso(new Date(endMs));
@@ -124,10 +123,11 @@ function checkExistingIntervals(
       sameWindowPct += prev.delta_pct;
     }
   }
-  if (sameWindowPct > MAX_WINDOW_CUMULATIVE_PCT) {
+  const maxCumulative = MAX_WINDOW_CUMULATIVE_PCT[incoming.window_type];
+  if (sameWindowPct > maxCumulative) {
     return {
       status: "monotonicity_rejected",
-      reason: "cumulative delta_pct exceeds 100% window capacity",
+      reason: `cumulative delta_pct exceeds ${maxCumulative}% window capacity`,
     };
   }
   return { status: "accepted" };

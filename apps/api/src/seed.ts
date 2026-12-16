@@ -122,7 +122,7 @@ const SEED_PROFILES: ReadonlyArray<SeedSliceProfile> = [
   },
   {
     provider: "antigravity",
-    planTier: "google_ai_ultra_250",
+    planTier: "google_ai_ultra_200",
     windowType: "5h",
     model: "gemini-4-carbon",
     effort: "xhigh",

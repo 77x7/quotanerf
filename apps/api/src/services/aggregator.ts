@@ -11,6 +11,7 @@ import {
   filterMadOutliers,
   formatUtcIso,
   HeatmapResponse,
+  MAX_BURST_SPAN_MS,
   median,
   NERF_SHIFT_THRESHOLD_PCT,
   PLAN_TIER_CATALOG,
@@ -40,7 +41,7 @@ import {
 import { loadCatalog } from "./catalog.ts";
 
 function summaryKey(version: string) {
-  return `dashboard:v3:summary:${version}`;
+  return `dashboard:v6:summary:${version}`;
 }
 
 function cacheKeyTimeseries(
@@ -50,7 +51,7 @@ function cacheKeyTimeseries(
   windowType: WindowType,
   range: TimeRange,
 ): string {
-  return `dashboard:v3:ts:${version}:${provider}:${planTier}:${windowType}:${range}`;
+  return `dashboard:v6:ts:${version}:${provider}:${planTier}:${windowType}:${range}`;
 }
 
 function cacheKeyHeatmap(
@@ -59,7 +60,7 @@ function cacheKeyHeatmap(
   planTier: PlanTier,
   windowType: WindowType,
 ): string {
-  return `dashboard:v3:heatmap:${version}:${provider}:${planTier}:${windowType}`;
+  return `dashboard:v6:heatmap:${version}:${provider}:${planTier}:${windowType}`;
 }
 
 function shiftIsoHours(baseIso: string, deltaHours: number): string {
@@ -187,6 +188,8 @@ export function eligibleReports<T extends StoredBurst>(rows: readonly T[], nowIs
   return rows.filter(r => {
     const id = r.contributor_hash;
     const start = firstSeen.get(id);
+    const spanMs = Date.parse(r.end_ts) - Date.parse(r.start_ts);
+    if (Number.isNaN(spanMs) || spanMs > MAX_BURST_SPAN_MS) return false;
     if (!weights.get(id) || excluded.has(id) || start === undefined || (hits.get(id) ?? 0) >= 3) return false;
     if ((registrations.get(Math.floor(start/60000)) ?? 0) >= 25 && now-start < 7*86400_000) return false;
     return (volume.get(id) ?? 0) <= 24 || Date.parse(r.received_at) < now-3600_000;
@@ -452,7 +455,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
   cacheWrites.push({
     key: summaryKey(catalog.version),
     value: JSON.stringify(summaryPayload),
-    ttl: 7200,
+    ttl: 300,
   });
 
   yield* Effect.all(

@@ -47,11 +47,17 @@ const AgyTranscriptLine = Schema.Struct({
 });
 
 function googlePlan(label: string | null | undefined): PlanTier | undefined {
-  switch (label?.trim().toLowerCase().replace(/[-_]/g, " ")) {
+  switch (label?.trim().toLowerCase().replace(/[-_]/g, " ").replace(/\s+/g, " ")) {
     case "pro":
     case "google ai pro": return "google_ai_pro_20";
-    case "ultra":
-    case "google ai ultra": return "google_ai_ultra_250";
+    case "ultra 100":
+    case "ultra 5x":
+    case "google ai ultra 100":
+    case "google ai ultra 5x": return "google_ai_ultra_100";
+    case "ultra 200":
+    case "ultra 20x":
+    case "google ai ultra 200":
+    case "google ai ultra 20x": return "google_ai_ultra_200";
     default: return undefined;
   }
 }
@@ -173,7 +179,11 @@ export function parseAgyUsageOutput(
 const SettingsJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
 const StatusCommand = Schema.Struct({ command: Schema.String });
 const PlanJson = Schema.fromJsonString(Schema.Struct({
-  tier: Schema.Literals(["google_ai_pro_20", "google_ai_ultra_250"]),
+  tier: Schema.Literals([
+    "google_ai_pro_20",
+    "google_ai_ultra_100",
+    "google_ai_ultra_200",
+  ]),
   reset: Schema.String,
 }));
 

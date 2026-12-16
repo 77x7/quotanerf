@@ -304,7 +304,7 @@ describe("Harness detection", () => {
       const recovered = await status();
       expect(recovered.harnesses.claude).toBe("cli");
       expect(recovered.harness_notices.claude).toContain("npm launcher");
-      expect(await detectClaudePlan()).toBe("claude_team");
+      expect(await detectClaudePlan()).toBe("claude_max_100");
     } finally {
       if (previousPath === undefined) delete process.env["PATH"];
       else process.env["PATH"] = previousPath;
@@ -366,7 +366,7 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
   it("only attributes known Claude subscriptions from signed-in status", () => {
     const plan = (subscriptionType: string, planTier = "other", loggedIn = true) =>
       claudePlanFromStatus(JSON.stringify({ loggedIn, subscriptionType, planTier }));
-    expect(plan("team")).toBe("claude_team");
+    expect(plan("team")).toBe("claude_max_100");
     expect(plan("pro")).toBe("claude_pro_20");
     expect(plan("max", "max_5x")).toBe("claude_max_100");
     expect(plan("max", "max_20x")).toBe("claude_max_200");
@@ -582,14 +582,16 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     expect(parsedQuotas).toHaveLength(2);
     expect(parsedQuotas[0]?.detected_plan_tier).toBeUndefined();
     const reset = parsedQuotas.find(q => q.window_type === "7d")!.resets_at_iso;
-    const cached = { tier: "google_ai_ultra_250", reset } as const;
+    const cached = { tier: "google_ai_ultra_100", reset } as const;
     const auto = parseAgyUsageOutput(agyUsageSample, "2026-12-15T14:00:00Z", "1.5.29", cached);
-    expect(auto.map(q => q.detected_plan_tier)).toEqual(["google_ai_ultra_250", "google_ai_ultra_250"]);
+    expect(auto.map(q => q.detected_plan_tier)).toEqual(["google_ai_ultra_100", "google_ai_ultra_100"]);
     expect(parseAgyUsageOutput(agyUsageSample, "2026-12-15T14:00:00Z", "1.5.29",
       { ...cached, reset: "2026-12-30T00:00:00Z" })).toEqual(parsedQuotas);
     const labeled = JSON.parse(agyUsageSample);
-    labeled.command.data.plan = "Free";
+    labeled.command.data.plan = "Google AI Ultra";
     expect(parseAgyUsageOutput(JSON.stringify(labeled), "2026-12-15T14:00:00Z", "1.5.29", cached)).toEqual(parsedQuotas);
+    labeled.command.data.plan = "Free";
+    expect(parseAgyUsageOutput(JSON.stringify(labeled), "2026-12-15T14:00:00Z", "1.5.29")).toEqual(parsedQuotas);
     labeled.command.data.plan = "Google AI Pro";
     const readings = parseAgyUsageOutput(JSON.stringify(labeled), "2026-12-15T14:00:00Z", "1.5.29");
     expect(readings.map(q => q.detected_plan_tier)).toEqual(["google_ai_pro_20", "google_ai_pro_20"]);
@@ -928,7 +930,7 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     // 2. Two independent Claude sessions emitting identical timestamp & token counts must both be counted
     const multiRoot = await makeTempWorkspace();
     const multiPaths = testPaths(multiRoot);
-    await writeConfig(multiPaths, { ...createDefaultConfig(), plan_tiers: { claude: "claude_team" } });
+    await writeConfig(multiPaths, { ...createDefaultConfig(), plan_tiers: { claude: "claude_max_100" } });
     const projA = path.join(multiPaths.claudeProjectsDir, "proj-a");
     const projB = path.join(multiPaths.claudeProjectsDir, "proj-b");
     await mkdir(projA, { recursive: true });
