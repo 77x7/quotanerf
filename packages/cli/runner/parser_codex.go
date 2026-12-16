@@ -130,13 +130,13 @@ func mapCodexPlanType(raw *string) string {
 		return ""
 	}
 	switch strings.ToLower(strings.TrimSpace(*raw)) {
-	case "prolite", "pro_lite", "pro-lite", "pro lite":
+	case "prolite", "pro_lite", "pro-lite", "pro lite", "self_serve_business_prolite", "business_prolite":
 		return "pro_100"
 	case "pro_500", "pro-500", "pro 500", "pro500", "pro_max", "promax":
 		return "pro_500"
-	case "pro":
+	case "pro", "self_serve_business_pro":
 		return "pro_200"
-	case "team", "business":
+	case "team", "business", "self_serve_business":
 		return "plus_20"
 	case "plus":
 		return "plus_20"
