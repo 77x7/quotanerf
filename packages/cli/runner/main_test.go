@@ -104,3 +104,22 @@ func TestPlanChangeBetweenScans(t *testing.T) {
 		t.Fatal("wrong plan")
 	}
 }
+
+func TestClaudeProbeOnboardingAndSpinnerStability(t *testing.T) {
+	screen := "Welcome to Claude Code v2.1.348\nChoose the text style that looks best with your terminal\n↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting"
+	if onboardingKey(screen) != "\r" {
+		t.Fatal("expected Enter key for Claude onboarding screen")
+	}
+	if onboardingKey("Current session\n14% used") != "" {
+		t.Fatal("unexpected onboarding key on usage screen")
+	}
+	a := []Quota{{Provider: "claude", WindowType: "5h", UsedPercent: 14, ResetsAtIso: "2026-12-16T22:00:00Z"}}
+	b := []Quota{{Provider: "claude", WindowType: "5h", UsedPercent: 14, ResetsAtIso: "2026-12-16T22:00:00Z"}}
+	c := []Quota{{Provider: "claude", WindowType: "5h", UsedPercent: 15, ResetsAtIso: "2026-12-16T22:00:00Z"}}
+	if !sameUsageSamples(a, b) {
+		t.Fatal("expected identical usage samples to match despite unrelated terminal spinner updates")
+	}
+	if sameUsageSamples(a, c) || sameUsageSamples(nil, a) {
+		t.Fatal("unexpected match for differing or empty samples")
+	}
+}

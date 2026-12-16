@@ -136,12 +136,31 @@ func trustKey(screen, dir string, moved bool) string {
 	return ""
 }
 
+func onboardingKey(screen string) string {
+	lower := strings.ToLower(screen)
+	if strings.Contains(lower, "choose the text style") && strings.Contains(lower, "enter to continue") {
+		return "\r"
+	}
+	return ""
+}
+
+func sameUsageSamples(a, b []Quota) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].WindowType != b[i].WindowType || a[i].UsedPercent != b[i].UsedPercent || a[i].ResetsAtIso != b[i].ResetsAtIso {
+			return false
+		}
+	}
+	return true
+}
+
 // Only the built-in /usage command is supplied. Never answer prompts outside
-// a verified folder created for this invocation. Keep terminal output in memory.
+// a verified empty probe folder. Keep terminal output in memory.
 func probeUsage(exe, dir, tier string) ([]Quota, string) {
 	err := createUsageDir(dir)
-	created := err == nil
-	if (!created && !os.IsExist(err)) || !emptyProbeDir(dir) {
+	if (err != nil && !os.IsExist(err)) || !emptyProbeDir(dir) {
 		return nil, "unsafe_folder"
 	}
 	terminal, err := pty.New()
@@ -165,10 +184,10 @@ func probeUsage(exe, dir, tier string) ([]Quota, string) {
 	go func() { io.Copy(view, io.LimitReader(terminal, 1<<20)); close(finished); io.Copy(io.Discard, terminal) }()
 	tick := time.NewTicker(300 * time.Millisecond)
 	defer tick.Stop()
-	deadline := time.After(14 * time.Second)
-	moved, confirmed := false, false
+	deadline := time.After(16 * time.Second)
+	moved, confirmed, onboarded := false, false, false
 	outcome := "unavailable"
-	var stable string
+	var stableSamples []Quota
 	for {
 		select {
 		case <-finished:
@@ -177,12 +196,24 @@ func probeUsage(exe, dir, tier string) ([]Quota, string) {
 			return nil, outcome
 		case <-tick.C:
 			screen := view.String()
+			if !onboarded {
+				if key := onboardingKey(screen); key != "" {
+					if !emptyProbeDir(dir) {
+						return nil, "unsafe_folder"
+					}
+					if _, err := terminal.Write([]byte(key)); err != nil {
+						return nil, outcome
+					}
+					onboarded = true
+					continue
+				}
+			}
 			if strings.Contains(strings.ToLower(screen), "quick safety check:") {
 				outcome = "trust_required"
 				if confirmed {
 					continue
 				}
-				if !created || !emptyProbeDir(dir) {
+				if !emptyProbeDir(dir) {
 					return nil, outcome
 				}
 				key := trustKey(screen, dir, moved)
@@ -197,13 +228,16 @@ func probeUsage(exe, dir, tier string) ([]Quota, string) {
 			}
 			samples := parseClaudeUsage(screen, tier, time.Now().UTC())
 			if len(samples) == 0 {
-				stable = ""
+				stableSamples = nil
 				continue
 			}
-			if stable == screen {
+			// Compare parsed usage values rather than the raw terminal buffer so
+			// unrelated animated spinners (e.g. "Scanning local sessions...") do
+			// not prevent convergence.
+			if sameUsageSamples(stableSamples, samples) {
 				return samples, "read"
 			}
-			stable = screen
+			stableSamples = samples
 		}
 	}
 }
