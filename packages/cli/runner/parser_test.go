@@ -44,7 +44,8 @@ func TestPrivateClaudeUsageDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !emptyProbeDir(dir) {
-		t.Fatal("new directory is not private")
+		real, err := filepath.EvalSymlinks(dir)
+		t.Fatalf("new directory is not private: canonical=%t resolveErr=%v permissions=%t", real == dir, err, privateUsageDir(dir))
 	}
 	dialog := "Accessing workspace:\n" + dir + "\nQuick safety check: is this a project you created or one you trust?\n> No, exit\nYes, I trust this folder\nEnter to confirm · Esc to cancel"
 	selected := strings.Replace(dialog, "> No, exit\nYes", "No, exit\n> Yes", 1)
@@ -65,7 +66,10 @@ func TestPrivateClaudeUsageDirectory(t *testing.T) {
 
 func TestManagedAgyTranscripts(t *testing.T) {
 	t.Setenv("PATH", "")
-	home := t.TempDir()
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := emptyTestPaths(home)
 	p.HomeDir = home
 	dir := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", strings.Repeat("a", 64), "antigravity-acp", "brain", "session", ".system_generated", "logs")
