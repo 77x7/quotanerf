@@ -35,7 +35,12 @@ func createUsageDir(dir string) error {
 
 func privateUsageDir(dir string) bool {
 	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	return err == nil && sd.String() != "" && strings.Replace(sd.String(), "D:PAI(", "D:P(", 1) == usageDirectoryACL()
+	if err != nil {
+		return false
+	}
+	// Windows can serialize a well-known account SID as an SDDL alias.
+	expected, err := windows.SecurityDescriptorFromString(usageDirectoryACL())
+	return err == nil && sd.String() != "" && strings.Replace(sd.String(), "D:PAI(", "D:P(", 1) == expected.String()
 }
 
 func backgroundCommand(ctx context.Context, name string, args ...string) *exec.Cmd {

@@ -1,6 +1,7 @@
 // Run after building the CLI: node tools/benchmark-sync.mjs [path/to/bin.mjs]
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -74,9 +75,11 @@ async function trial(native) {
     await writeFile(resolve(config, "config.json"), JSON.stringify({
       version: 1, machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
       api_base_url: `http://127.0.0.1:${server.address().port}`,
-      sharing_enabled: true, scheduler_installed: false, plan_tiers: {},
+      sharing_enabled: true, scheduler_installed: false, auto_updates: false,
+      plan_tiers: { claude: "claude_max_200", antigravity: "google_ai_pro_20" },
     }));
-    await writeFile(resolve(config, "contributor.token"), "local-test");
+    const { privateKey } = generateKeyPairSync("ed25519");
+    await writeFile(paths.keyFile, privateKey.export({ format: "der", type: "pkcs8" }).toString("hex"), { mode: 0o600 });
     const claude = resolve(home, ".claude/projects/bench");
     const agy = resolve(home, ".gemini/antigravity-cli/brain/bench");
     for (const dir of [claude, agy, data]) await mkdir(dir, { recursive: true });
