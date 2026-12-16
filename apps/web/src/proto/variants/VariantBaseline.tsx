@@ -23,7 +23,7 @@ import {
   getTierLabel,
 } from "../fixtureData.ts";
 
-const PROVIDER_LABELS: Record<Provider, string> = {
+const PROVIDER_LABELS = {
   codex: "Codex",
   claude: "Claude Code",
   antigravity: "Antigravity",
@@ -153,7 +153,10 @@ export function VariantBaseline() {
             <select
               aria-label="Plan tier"
               value={planTier}
-              onChange={(e) => setPlanTier(e.target.value as PlanTier)}
+              onChange={(e) => {
+                const selected = tiersForProvider.find(({ tier }) => tier === e.currentTarget.value);
+                if (selected) setPlanTier(selected.tier);
+              }}
               className="rounded-md px-3 py-1.5 text-sm font-medium"
               style={{
                 backgroundColor: "var(--bg-surface)",

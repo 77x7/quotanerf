@@ -602,11 +602,16 @@ type StudioProps = { readonly initialTakeover?: boolean } & (
   | { live?: false; data: typeof studioData; quorum: MethodologyResponse["quorum"] }
 );
 
+function studioSource(props: StudioProps) {
+  if (props.live) return { request: props.request, demoSeries: undefined };
+  const request: SummaryRequest = { status: "ready", summaries: props.data.summaries };
+  return { request, demoSeries: props.data.series };
+}
+
 export function VariantStudio(props: StudioProps) {
   const { initialTakeover = false, live } = props;
-  const request: SummaryRequest = live ? props.request : {status: "ready", summaries: props.data.summaries};
+  const { request, demoSeries } = studioSource(props);
   const summaries = request.status === "ready" ? request.summaries : [];
-  const demoSeries = live ? undefined : props.data.series;
   const [windowType, setWindowType] = useState<WindowType>("5h");
   const [selectedProvider, setSelectedProvider] = useState<Provider>("claude");
   const [selectedTier, setSelectedTier] = useState<PlanTier>("claude_max_200");
