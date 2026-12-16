@@ -1,0 +1,10 @@
+# Scheduled collector releases
+
+The launcher pins the Ed25519 public key in `packages/cli/runner/release.pub`. Keep the matching signing key in the signing account's private home directory at `~/.config/quotanerf-release/signing.pem`. Keep a secure backup apart from the build environment. Losing this key requires a manual launcher upgrade. Never send the private key to the build host or include it in a package.
+
+1. Choose a higher stable CLI version. Run the CLI tests, Go tests and `pnpm --filter quotanerf test:tear`. In `packages/cli`, run `pnpm pack` to build all six collectors. Verify the archive checksum on the signing machine, extract it and test the packaged commands.
+2. From the repository root run `node packages/cli/sign-release.mjs <extracted-package-directory>` against that exact package. The script writes signed manifests and content-addressed binaries under `apps/web/public/updates`. These generated files stay out of version control.
+3. Build the dashboard with the signed files present. For a separate build host, copy the signed updates directory to `apps/web/dist/updates` after the build. Include this directory on every site deployment. A fresh checkout needs the signed files from the last release even if the CLI has not changed.
+4. Publish the tested archive to npm and deploy the dashboard through Alchemy. Verify each manifest at `https://quotanerf.micr.dev/updates/<os>-<arch>.json` and compare the SHA-256 of its corresponding `<sha256>.bin` with the signed value. The OS and architecture names follow Go conventions.
+
+Keep the launcher's `--collect` invocation, exit code 3 for delivery failures, and persisted state readable by the previous collector. Test the rollback path before releasing. If a release fails in the field, publish a corrected higher version. Clients reject replays of a previously tried release. The original executable still handles startup, release verification and the Antigravity status hook. Changes to those require a new launcher installation.

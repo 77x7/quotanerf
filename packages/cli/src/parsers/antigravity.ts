@@ -1,16 +1,18 @@
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Option, Schema } from "effect";
-import { formatUtcIso, type WindowType } from "@quotanerf/shared";
+import { formatUtcIso, type PlanTier, type WindowType } from "@quotanerf/shared";
 import type { FileCursor } from "../config.ts";
 import { assertPathNotCredential } from "../paths.ts";
 import {
   normalizeCliVersion,
   normalizeModelId,
-  readAppendedBytes,
   readStoredQuotaFile,
+  scanAppendedLines,
+  STREAM_CHUNK_BYTES,
   walkMatchingFiles,
   type ProviderScanResult,
   type QuotaSnapshotEvent,
@@ -18,6 +20,20 @@ import {
 } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
+
+const BUF_PLANNER_RESPONSE = Buffer.from("PLANNER_RESPONSE");
+const BUF_MODEL = Buffer.from("MODEL");
+
+function isRelevantAgyLineBytes(lineBytes: Buffer): boolean {
+  return lineBytes.includes(BUF_PLANNER_RESPONSE) || lineBytes.includes(BUF_MODEL);
+}
+
+const ErrnoCode = Schema.Struct({ code: Schema.String });
+
+function isEnoentError(cause: unknown): boolean {
+  const parsed = Schema.decodeUnknownOption(ErrnoCode)(cause);
+  return Option.isSome(parsed) && parsed.value.code === "ENOENT";
+}
 
 const AgyTranscriptLine = Schema.Struct({
   source: Schema.optionalKey(Schema.String),
@@ -30,6 +46,16 @@ const AgyTranscriptLine = Schema.Struct({
   thinking_tokens: Schema.optionalKey(Schema.Finite),
 });
 
+function googlePlan(label: string | null | undefined): PlanTier | undefined {
+  switch (label?.trim().toLowerCase().replace(/[-_]/g, " ")) {
+    case "pro":
+    case "google ai pro": return "google_ai_pro_20";
+    case "ultra":
+    case "google ai ultra": return "google_ai_ultra_250";
+    default: return undefined;
+  }
+}
+
 const AgySettings = Schema.Struct({
   model: Schema.optionalKey(Schema.String),
 });
@@ -41,6 +67,19 @@ const AgyUsageBucket = Schema.Struct({
   resetTime: Schema.optionalKey(Schema.NullOr(Schema.String)),
   reset_time: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
+
+function matchingPlan(
+  groups: readonly { readonly buckets?: readonly (typeof AgyUsageBucket.Type)[] }[],
+  cached: typeof PlanJson.Type | undefined,
+  now: number,
+) {
+  if (!cached) return undefined;
+  const reset = Date.parse(cached.reset);
+  if (!(reset > now)) return undefined;
+  const matches = groups.some(group => group.buckets?.some(bucket =>
+    bucket.id === "gemini-weekly" && Date.parse(bucket.reset_time ?? bucket.resetTime ?? "") === reset));
+  return matches ? cached.tier : undefined;
+}
 
 function readAgyBucket(bucket: typeof AgyUsageBucket.Type) {
   const fraction = bucket.remaining_fraction ?? bucket.remainingFraction;
@@ -56,6 +95,8 @@ const AgyUsageOutput = Schema.Struct({
       name: Schema.optionalKey(Schema.String),
       data: Schema.optionalKey(
         Schema.Struct({
+          plan: Schema.optionalKey(Schema.NullOr(Schema.String)),
+          tier: Schema.optionalKey(Schema.NullOr(Schema.String)),
           groups: Schema.optionalKey(
             Schema.Array(
               Schema.Struct({
@@ -88,12 +129,16 @@ export function parseAgyUsageOutput(
   jsonText: string,
   observedAtIso: string,
   cliVersion?: string,
+  cached?: typeof PlanJson.Type,
 ): ReadonlyArray<QuotaSnapshotEvent> {
   const decoded = Schema.decodeUnknownOption(AgyUsageJson)(jsonText);
   if (Option.isNone(decoded)) return [];
 
-  const groups = decoded.value.command?.data?.groups ?? [];
+  const usage = decoded.value.command?.data;
+  const groups = usage?.groups ?? [];
+  const label = usage?.plan ?? usage?.tier;
   const tsMs = Date.parse(observedAtIso);
+  const tier = label == null ? matchingPlan(groups, cached, tsMs) : googlePlan(label);
   if (Number.isNaN(tsMs)) return [];
 
   const snapshots: Array<QuotaSnapshotEvent> = [];
@@ -111,6 +156,7 @@ export function parseAgyUsageOutput(
       const { resetMs, usedPercent } = reading;
       snapshots.push({
         provider: "antigravity",
+        detected_plan_tier: tier,
         timestamp_ms: tsMs,
         timestamp_iso: observedAtIso,
         window_type: windowType,
@@ -124,16 +170,79 @@ export function parseAgyUsageOutput(
   return snapshots;
 }
 
+const SettingsJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
+const StatusCommand = Schema.Struct({ command: Schema.String });
+const PlanJson = Schema.fromJsonString(Schema.Struct({
+  tier: Schema.Literals(["google_ai_pro_20", "google_ai_ultra_250"]),
+  reset: Schema.String,
+}));
+
+export async function configureAgyStatus(file: string, runner: string, install: boolean) {
+  assertPathNotCredential(file);
+  const win = process.platform === "win32";
+  // agy escapes embedded quotes before cmd /c. The cd builtin accepts unquoted spaces.
+  if (win && (!path.isAbsolute(runner) || /[%!"&|<>^\r\n]/.test(runner) || runner.startsWith("\\\\"))) {
+    throw new Error("Unsupported Windows status line path");
+  }
+  const command = win
+    ? "cd /d " + path.dirname(runner) + " && .\\" + path.basename(runner) + " --agy-status"
+    : "'" + runner.replaceAll("'", "'\\''") + "' --agy-status";
+  const raw = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (isEnoentError(error)) return "{}";
+    throw error;
+  });
+  if (!install && !raw.includes("--agy-status")) return false;
+  const settings = { ...Schema.decodeUnknownSync(SettingsJson)(raw) };
+  const existing = Schema.decodeUnknownOption(StatusCommand)(settings["statusLine"]);
+  const ours = Option.isSome(existing) && existing.value.command === command;
+  if (install) {
+    if ("statusLine" in settings) return ours;
+    settings["statusLine"] = { type: "command", command, stack_with_default: true };
+    await mkdir(path.dirname(file), { recursive: true });
+  } else {
+    if (!ours) return false;
+    delete settings["statusLine"];
+  }
+  await writeFile(file, JSON.stringify(settings, null, 2) + "\n", { mode: 0o600 });
+  return true;
+}
+
+async function readAgyPlan(file: string) {
+  const planPath = path.join(path.dirname(file), "agy-plan.json");
+  assertPathNotCredential(planPath);
+  const plan = Schema.decodeUnknownOption(PlanJson)(await readFile(planPath, "utf8").catch(() => ""));
+  return Option.getOrUndefined(plan);
+}
+
+const ActiveRelease = Schema.fromJsonString(Schema.Struct({ releaseId: Schema.String }));
+
+// T3 replaces active.json on upgrade. Resolve it per check without changing the user's PATH.
+export async function agyEnvironment(homeDir = homedir()): Promise<NodeJS.ProcessEnv> {
+  const search = process.env["PATH"];
+  if (!search) return process.env;
+  const root = path.join(homeDir, ".t3", "tools", "antigravity-acp", process.platform + "-" + process.arch);
+  const manifest = path.join(root, "active.json");
+  assertPathNotCredential(manifest);
+  const raw = await readFile(manifest, "utf8").catch(() => "");
+  const active = Schema.decodeUnknownOption(ActiveRelease)(raw);
+  if (Option.isNone(active) || !/^[a-f0-9]{64}$/.test(active.value.releaseId)) return process.env;
+  const dir = path.join(root, "versions", active.value.releaseId);
+  assertPathNotCredential(dir);
+  return { ...process.env, PATH: search + path.delimiter + dir };
+}
+
 export async function pollAgyUsageCli(
   quotaFilePath: string,
   nowDate?: Date,
+  homeDir?: string,
 ): Promise<ReadonlyArray<QuotaSnapshotEvent>> {
   assertPathNotCredential(quotaFilePath);
   const nowIso = formatUtcIso(nowDate ?? new Date());
 
+  const env = await agyEnvironment(homeDir);
   const [verRes, usageRes] = await Promise.allSettled([
-    execFileAsync("agy", ["--version"], { timeout: 3_000 }),
-    execFileAsync("agy", ["usage", "--json"], { timeout: 5_000 }),
+    execFileAsync("agy", ["--version"], { env, timeout: 3_000, windowsHide: true }),
+    execFileAsync("agy", ["usage", "--json"], { env, timeout: 12_000, windowsHide: true }),
   ]);
 
   const cliVersion =
@@ -143,9 +252,10 @@ export async function pollAgyUsageCli(
   if (usageRes.status === "fulfilled") {
     stdout = usageRes.value.stdout;
   } else {
+    if (isEnoentError(usageRes.reason)) return [];
     try {
       const fallback = await execFileAsync("agy", ["-p", "/usage", "--output-format", "json"], {
-        timeout: 8_000,
+        env, timeout: 8_000, windowsHide: true,
       });
       stdout = fallback.stdout;
     } catch {
@@ -153,12 +263,13 @@ export async function pollAgyUsageCli(
     }
   }
 
-  const snapshots = parseAgyUsageOutput(stdout, nowIso, cliVersion);
-  if (snapshots.length > 0) {
+  const readings = parseAgyUsageOutput(stdout, nowIso, cliVersion, await readAgyPlan(quotaFilePath));
+  if (readings.length > 0) {
     await mkdir(path.dirname(quotaFilePath), { recursive: true });
-    const lines = snapshots.map((s) =>
+    const lines = readings.map((s) =>
       JSON.stringify({
         ts: s.timestamp_iso,
+        detected_plan_tier: s.detected_plan_tier,
         window_type: s.window_type,
         used_percent: s.used_percent,
         resets_at: s.resets_at_iso,
@@ -167,7 +278,7 @@ export async function pollAgyUsageCli(
     );
     await appendFile(quotaFilePath, lines.join("\n") + "\n", "utf8");
   }
-  return snapshots;
+  return readings;
 }
 
 async function readDefaultAgyModel(settingsFilePath: string): Promise<string> {
@@ -176,15 +287,16 @@ async function readDefaultAgyModel(settingsFilePath: string): Promise<string> {
     const raw = await readFile(settingsFilePath, "utf8");
     const decoded = Schema.decodeUnknownOption(AgySettingsJson)(raw);
     if (Option.isSome(decoded) && decoded.value.model !== undefined) {
-      return normalizeModelId(decoded.value.model, "gemini-4-neon");
+      return normalizeModelId(decoded.value.model);
     }
   } catch {
-    // Missing or unreadable settings file falls back to default model enum.
+    // Missing settings cannot establish a model price.
   }
-  return "gemini-4-neon";
+  return "unknown";
 }
 
 export interface AntigravityScanOptions {
+  readonly homeDir?: string;
   readonly brainDir: string;
   readonly settingsFilePath: string;
   readonly quotaFilePath: string;
@@ -192,48 +304,52 @@ export interface AntigravityScanOptions {
   readonly ignoreCursors?: boolean;
 }
 
-function parseAgyTranscriptChunk(
-  text: string,
+function processAgyTranscriptLine(
+  line: string,
   defaultModel: string,
   turns: Array<TokenTurnEvent>,
 ): void {
-  for (const rawLine of text.split("\n")) {
-    const line = rawLine.trim();
-    if (line.length === 0 || (!line.includes("PLANNER_RESPONSE") && !line.includes("MODEL"))) {
-      continue;
-    }
-    const decoded = Schema.decodeUnknownOption(AgyTranscriptJson)(line);
-    if (Option.isNone(decoded)) continue;
+  const decoded = Schema.decodeUnknownOption(AgyTranscriptJson)(line);
+  if (Option.isNone(decoded)) return;
 
-    const step = decoded.value;
-    if ((step.type !== "PLANNER_RESPONSE" && step.source !== "MODEL") || step.created_at === undefined) {
-      continue;
-    }
-    const tsMs = Date.parse(step.created_at);
-    if (Number.isNaN(tsMs)) continue;
-
-    const inputTokens = Math.max(0, Math.round(step.input_tokens ?? 0));
-    const cachedTokens = Math.max(0, Math.round(step.cache_read_tokens ?? 0));
-    const rawOutput = Math.max(0, Math.round(step.output_tokens ?? 0));
-    const reasoningTokens = Math.max(0, Math.round(step.thinking_tokens ?? 0));
-    const nonReasoningOutput = Math.max(0, rawOutput - reasoningTokens);
-    if (inputTokens + cachedTokens + nonReasoningOutput + reasoningTokens <= 0) continue;
-
-    turns.push({
-      provider: "antigravity",
-      timestamp_ms: tsMs,
-      timestamp_iso: formatUtcIso(new Date(tsMs)),
-      model: normalizeModelId(step.model, defaultModel),
-      reasoning_effort: "unknown",
-      cli_version: "unknown",
-      input_tokens: inputTokens,
-      cached_tokens: cachedTokens,
-      cache_write_tokens: 0,
-      output_tokens: nonReasoningOutput,
-      reasoning_tokens: reasoningTokens,
-      turns: 1,
-    });
+  const step = decoded.value;
+  if ((step.type !== "PLANNER_RESPONSE" && step.source !== "MODEL") || step.created_at === undefined) {
+    return;
   }
+  const tsMs = Date.parse(step.created_at);
+  if (Number.isNaN(tsMs)) return;
+
+  const inputTokens = Math.max(0, Math.round(step.input_tokens ?? 0));
+  const cachedTokens = Math.max(0, Math.round(step.cache_read_tokens ?? 0));
+  const rawOutput = Math.max(0, Math.round(step.output_tokens ?? 0));
+  const reasoningTokens = Math.max(0, Math.round(step.thinking_tokens ?? 0));
+  const nonReasoningOutput = Math.max(0, rawOutput - reasoningTokens);
+  if (inputTokens + cachedTokens + nonReasoningOutput + reasoningTokens <= 0) return;
+
+  turns.push({
+    provider: "antigravity",
+    timestamp_ms: tsMs,
+    timestamp_iso: formatUtcIso(new Date(tsMs)),
+    model: normalizeModelId(step.model, defaultModel),
+    reasoning_effort: "unknown",
+    cli_version: "unknown",
+    input_tokens: inputTokens,
+    cached_tokens: cachedTokens,
+    cache_write_tokens: 0,
+    output_tokens: nonReasoningOutput,
+    reasoning_tokens: reasoningTokens,
+    turns: 1,
+  });
+}
+
+async function managedBrain(home: string) {
+  const root = path.join(home, ".t3", "userdata", "providers", "antigravity");
+  const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+  const profiles = entries.filter(entry => entry.isDirectory() && /^[a-f0-9]{64}$/i.test(entry.name));
+  const profile = profiles[0];
+  if (!profile || profiles.length !== 1) return;
+  const brain = path.join(root, profile.name, "antigravity-acp", "brain");
+  if (await realpath(brain).catch(() => undefined) === brain) return brain;
 }
 
 /**
@@ -244,14 +360,16 @@ function parseAgyTranscriptChunk(
 export async function scanAntigravityLogs(
   options: AntigravityScanOptions,
 ): Promise<ProviderScanResult> {
-  const [allTranscripts, defaultModel, quotas] = await Promise.all([
-    walkMatchingFiles(
-      options.brainDir,
-      (_full, name) => name === "transcript_full.jsonl" || name === "transcript.jsonl",
-    ),
-    readDefaultAgyModel(options.settingsFilePath),
-    readStoredQuotaFile("antigravity", options.quotaFilePath),
-  ]);
+  const chunkBuffer = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  const ignore = options.ignoreCursors === true;
+  const managed = options.homeDir && await managedBrain(options.homeDir);
+  const allTranscripts: string[] = [];
+  for (const root of new Set([options.brainDir, managed])) {
+    if (!root) continue;
+    const files = await walkMatchingFiles(root, (_full, name) =>
+      name === "transcript_full.jsonl" || name === "transcript.jsonl");
+    allTranscripts.push(...files);
+  }
 
   // Deduplicate per parent directory, preferring transcript_full.jsonl.
   const byDir = new Map<string, string>();
@@ -266,15 +384,23 @@ export async function scanAntigravityLogs(
 
   const turns: Array<TokenTurnEvent> = [];
   let totalBytes = 0;
+  const defaultModel = files.length ? await readDefaultAgyModel(options.settingsFilePath) : "unknown";
 
   for (const filePath of files) {
-    const prev = options.ignoreCursors === true ? undefined : options.cursors.get(filePath);
-    const { text, bytesRead, nextOffset, fileSize } = await readAppendedBytes(filePath, prev?.offset ?? 0);
+    const prev = ignore ? undefined : options.cursors.get(filePath);
+    const { bytesRead, nextOffset, fileSize } = await scanAppendedLines({
+      filePath,
+      previousOffset: prev?.offset ?? 0,
+      chunkBuffer,
+      shouldDecodeLine: isRelevantAgyLineBytes,
+      onLine: (line) => {
+        processAgyTranscriptLine(line, defaultModel, turns);
+      },
+    });
     if (bytesRead === 0) continue;
     totalBytes += bytesRead;
-    parseAgyTranscriptChunk(text, defaultModel, turns);
 
-    if (options.ignoreCursors !== true) {
+    if (!ignore) {
       options.cursors.set(filePath, {
         path: filePath,
         offset: nextOffset,
@@ -282,6 +408,12 @@ export async function scanAntigravityLogs(
       });
     }
   }
+
+  const quotas = await readStoredQuotaFile("antigravity", options.quotaFilePath, {
+    cursors: options.cursors,
+    ignoreCursors: ignore,
+    chunkBuffer,
+  });
 
   return {
     provider: "antigravity",

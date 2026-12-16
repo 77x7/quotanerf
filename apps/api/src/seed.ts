@@ -186,14 +186,13 @@ function makeSliceBurstsForHour(
     const jitter = (rng() - 0.5) * 0.25;
     const deltaPct = Number(Math.min(95, Math.max(1.2, cleanDelta + webBleed + jitter)).toFixed(2));
 
-    const startTs = formatUtcIso(new Date(bucketDate.getTime() + 5 * 60 * 1000));
-    const endTs = formatUtcIso(new Date(bucketDate.getTime() + 24 * 60 * 1000));
+    const startTs = formatUtcIso(new Date(bucketDate.getTime() + devIndex * 1000 + 5 * 60 * 1000));
+    const endTs = formatUtcIso(new Date(bucketDate.getTime() + devIndex * 1000 + 24 * 60 * 1000));
 
     rows.push({
       id: `seed_${profile.provider}_${profile.planTier}_${profile.windowType}_${hoursAgo}_${d}`,
       contributor_hash: `contrib_${profile.provider}_${devIndex}`,
       machine_id: `00000000-0000-4000-8000-${String(devIndex + 1000).padStart(12, "0")}`,
-      is_canary: false,
       status: "accepted",
       received_at: endTs,
       schema_version: 1,
@@ -217,58 +216,12 @@ function makeSliceBurstsForHour(
     });
   }
 
-  // Every 4 hours (and every 2h in the last 6h), record an unforgeable Canary run (zero U_i bleed).
-  if (hoursAgo % 4 === 0 || (isRecent && hoursAgo % 2 === 0)) {
-    const scale = profile.tokenScale;
-    const cIn = Math.round(120_000 * scale);
-    const cCached = Math.round(900_000 * scale);
-    const cWrite = profile.provider === "claude" ? Math.round(60_000 * scale) : 0;
-    const cOut = Math.round(14_000 * scale);
-    const cReason = Math.round(8_000 * scale);
-    const canaryDelta =
-      (cIn / 1e6) * profile.baseBeta[0] * mult +
-      (cCached / 1e6) * profile.baseBeta[1] * cachedMult +
-      (cWrite / 1e6) * profile.baseBeta[2] * mult +
-      (cOut / 1e6) * profile.baseBeta[3] * mult +
-      (cReason / 1e6) * profile.baseBeta[4] * mult;
-
-    const cStart = formatUtcIso(new Date(bucketDate.getTime() + 40 * 60 * 1000));
-    const cEnd = formatUtcIso(new Date(bucketDate.getTime() + 44 * 60 * 1000));
-
-    rows.push({
-      id: `canary_${profile.provider}_${profile.planTier}_${profile.windowType}_${hoursAgo}`,
-      contributor_hash: `canary_node_${profile.provider}`,
-      machine_id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
-      is_canary: true,
-      status: "accepted",
-      received_at: cEnd,
-      schema_version: 1,
-      provider: profile.provider,
-      plan_tier: profile.planTier,
-      model: profile.model,
-      reasoning_effort: profile.effort,
-      cli_version: profile.cliVersion,
-      window_type: profile.windowType,
-      window_resets_at_bucket: resetIso,
-      bucket_utc: bucketIso,
-      start_ts: cStart,
-      end_ts: cEnd,
-      delta_pct: Number(Math.max(0.5, canaryDelta).toFixed(2)),
-      delta_input_tokens: cIn,
-      delta_cached_tokens: cCached,
-      delta_cache_write_tokens: cWrite,
-      delta_output_tokens: cOut,
-      delta_reasoning_tokens: cReason,
-      turns: 12,
-    });
-  }
-
   return rows;
 }
 
 /**
  * Populate a local SQLite database with 7 full days of hourly multi-provider community
- * + Canary telemetry and execute the real hourly aggregation + R2 snapshot export jobs.
+ * telemetry and execute the real hourly aggregation + R2 snapshot export jobs.
  */
 export const seedLocalDatabase = Effect.fn("Seed.seedLocalDatabase")(function* (
   nowIso: string,

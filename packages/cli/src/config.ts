@@ -26,6 +26,7 @@ export const CliConfig = Schema.Struct({
   machine_id: Schema.NonEmptyString,
   api_base_url: Schema.NonEmptyString,
   sharing_enabled: Schema.Boolean,
+  auto_updates: Schema.optionalKey(Schema.Boolean),
   plan_tiers: ProviderTierMap,
   claude_original_statusline: Schema.optionalKey(Schema.String),
   scheduler_installed: Schema.Boolean,
@@ -91,6 +92,8 @@ export const PendingUploadEntry = Schema.Struct({
 export interface PendingUploadEntry extends Schema.Schema.Type<typeof PendingUploadEntry> {}
 
 export const CliState = Schema.Struct({
+  claude_probe: Schema.optionalKey(Schema.Struct({ checked_ms: Schema.Finite, outcome: Schema.String })),
+  last_quota_ms: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
   version: Schema.Literal(1),
   cursors: Schema.Array(FileCursor),
   claude_watermarks: Schema.Array(ClaudeMessageWatermark),
@@ -146,25 +149,25 @@ export async function writeConfig(paths: CliPaths, config: CliConfig): Promise<v
   await writeFile(paths.configFile, JSON.stringify(config, null, 2) + "\n", "utf8");
 }
 
-export async function readContributorToken(paths: CliPaths): Promise<string | null> {
-  assertPathNotCredential(paths.tokenFile);
+export async function readSigningKey(paths: CliPaths): Promise<string | null> {
+  assertPathNotCredential(paths.keyFile);
   try {
-    const raw = (await readFile(paths.tokenFile, "utf8")).trim();
+    const raw = (await readFile(paths.keyFile, "utf8")).trim();
     return raw.length > 0 ? raw : null;
   } catch {
     return null;
   }
 }
 
-export async function writeContributorToken(paths: CliPaths, token: string): Promise<void> {
-  assertPathNotCredential(paths.tokenFile);
+export async function writeSigningKey(paths: CliPaths, token: string): Promise<void> {
+  assertPathNotCredential(paths.keyFile);
   await mkdir(paths.configDir, { recursive: true });
-  await writeFile(paths.tokenFile, token.trim() + "\n", { encoding: "utf8", mode: 0o600 });
-  await chmod(paths.tokenFile, 0o600).catch(() => undefined);
+  await writeFile(paths.keyFile, token.trim() + "\n", { encoding: "utf8", mode: 0o600 });
+  await chmod(paths.keyFile, 0o600).catch(() => undefined);
 }
 
-export async function clearContributorToken(paths: CliPaths): Promise<void> {
-  await rm(paths.tokenFile, { force: true });
+export async function clearSigningKey(paths: CliPaths): Promise<void> {
+  await rm(paths.keyFile, { force: true });
 }
 
 export async function readState(paths: CliPaths): Promise<CliState> {

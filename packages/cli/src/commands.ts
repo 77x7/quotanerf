@@ -1,37 +1,31 @@
+import { generateKeyPairSync } from "node:crypto";
 import { spawn } from "node:child_process";
 import { rm } from "node:fs/promises";
 import { text as readStreamText } from "node:stream/consumers";
-import { setTimeout as delayMs } from "node:timers/promises";
 import * as prompts from "@clack/prompts";
 import { Effect, Option, Schema } from "effect";
 import { cli, define } from "gunshi";
 import {
-  CacheState,
-  getPlanTiersForProvider,
+  isPlanTierForProvider,
   PlanTier,
   Provider,
-  PROVIDERS,
-  ReasoningEffort,
-  WindowType,
   type PlanTier as PlanTierType,
   type Provider as ProviderType,
 } from "@quotanerf/shared";
-import { runCanaryBenchmark } from "./canary.ts";
 import {
-  pollGitHubDeviceFlow,
   readSentLog,
-  startGitHubDeviceFlow,
   uploadBursts,
-  uploadCanarySubmission,
 } from "./client.ts";
 import {
-  clearContributorToken,
+  type CliConfig,
+  clearSigningKey,
   readConfig,
-  readContributorToken,
+  readSigningKey,
   writeConfig,
-  writeContributorToken,
+  writeSigningKey,
 } from "./config.ts";
 import {
+  detectClaudePlan,
   installClaudeStatusLineHook,
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
@@ -39,11 +33,14 @@ import {
 import { resolveCliPaths, type CliPaths } from "./paths.ts";
 import {
   acknowledgePendingUploads,
+  collectionHealth,
   detectInstalledClis,
+  type DetectedProviderCli,
   scanLocalProviders,
   summarizeLocalStats,
 } from "./scanner.ts";
-import { installScheduledRunner, uninstallScheduledRunner } from "./scheduler.ts";
+import { configureAgyStatus } from "./parsers/antigravity.ts";
+import { installScheduledRunner, resolveSchedulerInvocation, uninstallScheduledRunner } from "./scheduler.ts";
 
 export interface CliIo {
   readonly stdout: (line: string) => void;
@@ -152,7 +149,7 @@ async function runStatsCommand(
     s.window_type,
     String(s.burst_count),
     String(s.total_turns),
-    `$${s.total_api_usd.toFixed(2)}`,
+    s.total_api_usd === null ? "Unpriced" : `$${s.total_api_usd.toFixed(2)}`,
     s.implied_window_q25_usd !== null ? `$${s.implied_window_q25_usd.toFixed(2)}` : "-",
     s.implied_window_q50_usd !== null ? `$${s.implied_window_q50_usd.toFixed(2)}` : "-",
     s.latest_used_pct !== null ? `${s.latest_used_pct.toFixed(1)}%` : "-",
@@ -169,6 +166,59 @@ async function runStatsCommand(
   );
 }
 
+const harnessNames = { codex: "Codex", claude: "Claude Code", antigravity: "Antigravity" };
+const detectionLabels = { cli: "CLI detected", broken: "CLI failed to start", data_only: "Local data only", not_detected: "Not detected" };
+
+function showHarnesses(io: CliIo, detected: readonly DetectedProviderCli[]) {
+  for (const { provider, source, notice } of detected) {
+    io.stdout(`  ${harnessNames[provider].padEnd(12)}  ${detectionLabels[source]}`);
+    if (notice) io.stdout(`                ${notice}`);
+  }
+}
+
+function hasClaude(detected: readonly DetectedProviderCli[]) {
+  return detected.some(({ provider, source, hasLocalData }) =>
+    provider === "claude" && (source === "cli" || source === "data_only" || hasLocalData));
+}
+
+async function configureClaude(paths: CliPaths, existing: CliConfig, io: CliIo) {
+  const config = { ...existing };
+  try {
+    await installClaudeStatusLineHook(paths.claudeSettingsFile, async (command) => {
+      // Save the original command before changing Claude settings so an interrupted setup is reversible.
+      if (command === undefined) delete config.claude_original_statusline;
+      else config.claude_original_statusline = command;
+      await writeConfig(paths, config);
+    });
+  } catch {
+    io.stderr("Claude Code tracking was skipped. Check that Claude’s settings.json is valid and writable, then rerun setup.");
+  }
+  return config;
+}
+
+// launchd can start the native runner as soon as the job is loaded.
+async function configureChecks(
+  paths: CliPaths, config: CliConfig, install: boolean, detected: readonly DetectedProviderCli[], io: CliIo,
+) {
+  await writeConfig(paths, config);
+  if (!install) return config.scheduler_installed;
+  const invocation = resolveSchedulerInvocation(paths);
+  const { activated } = await installScheduledRunner(paths, { invocation });
+  if (detected.some(d => d.provider === "antigravity" && d.source === "cli")) {
+    try {
+      if (!await configureAgyStatus(paths.antigravitySettingsFile, invocation.argv[0]!, true)) {
+        io.stderr("Kept your custom Antigravity status line. Plan detection may be unavailable.");
+      }
+    } catch {
+      io.stderr("Couldn’t install Antigravity plan detection. Check settings.json and rerun setup.");
+    }
+  }
+  if (activated !== config.scheduler_installed) {
+    await writeConfig(paths, { ...config, scheduler_installed: activated });
+  }
+  return activated;
+}
+
 async function runInitCommand(
   paths: CliPaths,
   io: CliIo,
@@ -178,58 +228,16 @@ async function runInitCommand(
   const detected = await detectInstalledClis(paths);
   const nextApiUrl = options.apiUrl ?? existing.api_base_url;
 
-  let claudeOriginal = existing.claude_original_statusline;
-  let claudeHookConfigured = false;
-  const claudeDetected = detected.some((d) => d.provider === "claude" && d.installed);
+  let nextConfig = { ...existing, api_base_url: nextApiUrl };
+  const shouldInstallHook = options.installClaudeHook || (!options.noInput && io.isTty &&
+    hasClaude(detected));
+  if (shouldInstallHook) nextConfig = await configureClaude(paths, nextConfig, io);
+  const schedulerInstalled = await configureChecks(paths, nextConfig, options.installScheduler, detected, io);
 
-  let shouldInstallHook = options.installClaudeHook;
-  if (!shouldInstallHook && claudeDetected && !options.noInput && io.isTty) {
-    const answer = await prompts.confirm({
-      message: "Add QuotaNerf statusLine wrapper to ~/.claude/settings.json (preserves existing statusLine)?",
-      initialValue: true,
-    });
-    shouldInstallHook = answer === true;
-  }
-
-  if (shouldInstallHook) {
-    const res = await installClaudeStatusLineHook(paths.claudeSettingsFile);
-    claudeHookConfigured = res.installed;
-    if (res.previousCommand !== undefined && claudeOriginal === undefined) {
-      claudeOriginal = res.previousCommand;
-    }
-  }
-
-  let schedulerInstalled = existing.scheduler_installed;
-  if (options.installScheduler) {
-    const sched = await installScheduledRunner(paths);
-    schedulerInstalled = sched.artifact.files.length > 0;
-  }
-
-  const nextConfig =
-    claudeOriginal !== undefined
-      ? {
-          ...existing,
-          api_base_url: nextApiUrl,
-          claude_original_statusline: claudeOriginal,
-          scheduler_installed: schedulerInstalled,
-        }
-      : {
-          ...existing,
-          api_base_url: nextApiUrl,
-          scheduler_installed: schedulerInstalled,
-        };
-
-  await writeConfig(paths, nextConfig);
-
-  io.stdout("QuotaNerf initialized in local-only mode (no telemetry is uploaded until you run `quotanerf share enable`).");
+  if (options.installScheduler && !schedulerInstalled) reportScheduleFailure(io);
+  io.stdout(existing.sharing_enabled ? "Community sharing remains enabled." : "QuotaNerf initialized in local-only mode. Nothing is uploaded.");
   io.stdout(`Config: ${paths.configFile}`);
-  for (const cliInfo of detected) {
-    const status = cliInfo.installed ? `found (${cliInfo.version ?? "installed"})` : "not found";
-    io.stdout(`  ${cliInfo.provider.padEnd(12)} ${status}`);
-  }
-  if (claudeHookConfigured) {
-    io.stdout("  claude hook  statusLine wrapper configured in ~/.claude/settings.json");
-  }
+  showHarnesses(io, detected);
   io.stdout("\nNext steps:");
   io.stdout("  quotanerf stats        View your local burn rate and implied $/window");
   io.stdout("  quotanerf --dry-run    Inspect the exact numbers-only JSON payload");
@@ -285,9 +293,9 @@ async function runSyncCommand(
     return;
   }
 
-  const token = await readContributorToken(paths);
+  const token = await readSigningKey(paths);
   if (token === null) {
-    io.stderr("Sharing is enabled, but no contributor token is stored. Run `quotanerf share enable`.");
+    io.stderr("Sharing is enabled, but no signing key is stored. Run `quotanerf share enable`.");
     process.exitCode = 1;
     return;
   }
@@ -295,7 +303,7 @@ async function runSyncCommand(
   const ingest = await Effect.runPromise(
     uploadBursts({
       apiBaseUrl: scan.config.api_base_url,
-      contributorToken: token,
+      signingKey: token,
       payloads,
       sentLogFile: paths.sentLogFile,
       onChunkUploaded: async (startIndex, count) => {
@@ -317,9 +325,8 @@ async function runSyncCommand(
 }
 
 interface ShareCommandOptions {
-  readonly noInput: boolean;
+  readonly updates?: string | undefined;
   readonly apiUrl?: string | undefined;
-  readonly token?: string | undefined;
   readonly tier?: string | undefined;
   readonly provider?: string | undefined;
   readonly skipScheduler?: boolean | undefined;
@@ -331,64 +338,24 @@ interface MutablePlanTiers {
   antigravity?: PlanTierType;
 }
 
-async function authorizeViaGitHubDeviceFlow(
-  apiBaseUrl: string,
-  io: CliIo,
-): Promise<string | null> {
-  const start = await Effect.runPromise(startGitHubDeviceFlow(apiBaseUrl));
-  io.stdout(`Open ${start.verification_uri} and enter code: ${start.user_code}`);
-  io.stdout("Waiting for GitHub authorization (verifies account age >= 30 days; server stores only a salted hash)...");
-
-  const deadline = Date.now() + start.expires_in * 1000;
-  let pollIntervalMs = Math.max(1000, start.interval * 1000);
-  while (Date.now() < deadline) {
-    await delayMs(pollIntervalMs);
-    const poll = await Effect.runPromise(pollGitHubDeviceFlow(apiBaseUrl, start.device_code));
-    if (poll.status === "authorized" && poll.contributor_token !== undefined) {
-      return poll.contributor_token;
-    }
-    if (poll.status === "slow_down") {
-      pollIntervalMs += 5000;
-      continue;
-    }
-    if (poll.status === "expired" || poll.status === "denied") {
-      io.stderr(poll.message ?? `GitHub authorization ${poll.status}.`);
-      return null;
-    }
+function resolveUpdatedPlanTiers(current: MutablePlanTiers, options: ShareCommandOptions) {
+  const next = { ...current };
+  if (options.provider === undefined && options.tier === undefined) return next;
+  const provider = Schema.decodeUnknownOption(Provider)(options.provider);
+  if (Option.isNone(provider)) return null;
+  if (options.tier === "auto") {
+    delete next[provider.value];
+    return next;
   }
-  io.stderr("Timed out waiting for GitHub authorization.");
-  return null;
+  const tier = Schema.decodeUnknownOption(PlanTier)(options.tier);
+  if (Option.isNone(tier) || !isPlanTierForProvider(provider.value, tier.value)) return null;
+  next[provider.value] = tier.value;
+  return next;
 }
 
-async function resolveUpdatedPlanTiers(
-  current: MutablePlanTiers,
-  options: ShareCommandOptions,
-  io: CliIo,
-): Promise<MutablePlanTiers> {
-  const nextTiers: MutablePlanTiers = { ...current };
-  if (options.provider !== undefined && options.tier !== undefined) {
-    const parsedProvider = Schema.decodeUnknownOption(Provider)(options.provider);
-    const parsedTier = Schema.decodeUnknownOption(PlanTier)(options.tier);
-    if (Option.isSome(parsedProvider) && Option.isSome(parsedTier)) {
-      nextTiers[parsedProvider.value] = parsedTier.value;
-    }
-    return nextTiers;
-  }
-  if (options.noInput || !io.isTty) return nextTiers;
-
-  for (const provider of PROVIDERS) {
-    if (nextTiers[provider] !== undefined) continue;
-    const tierOptions = getPlanTiersForProvider(provider);
-    const picked = await prompts.select({
-      message: `Confirm your ${provider} subscription tier (press Escape to skip):`,
-      options: tierOptions.map((t) => ({ value: t.tier, label: t.label })),
-    });
-    if (!prompts.isCancel(picked)) {
-      const parsed = Schema.decodeUnknownOption(PlanTier)(String(picked));
-      if (Option.isSome(parsed)) nextTiers[provider] = parsed.value;
-    }
-  }
-  return nextTiers;
+function reportScheduleFailure(io: CliIo) {
+  process.exitCode = 1;
+  io.stderr("Automatic checks couldn’t start. Run npx quotanerf sync for a single check, or retry npx quotanerf init --scheduler to set up 15-minute checks.");
 }
 
 async function runShareCommand(
@@ -407,13 +374,17 @@ async function runShareCommand(
   }
 
   if (action === "status") {
-    const hasToken = (await readContributorToken(paths)) !== null;
+    const [key, detected] = await Promise.all([readSigningKey(paths), detectInstalledClis(paths)]);
     io.stdout(
       JSON.stringify(
         {
           sharing_enabled: config.sharing_enabled,
+          auto_updates: config.auto_updates !== false,
           api_base_url: config.api_base_url,
-          has_contributor_token: hasToken,
+          has_signing_key: key !== null,
+          collection: await collectionHealth(paths, config, detected),
+          harnesses: Object.fromEntries(detected.map(({ provider, source }) => [provider, source])),
+          harness_notices: Object.fromEntries(detected.flatMap(d => d.notice ? [[d.provider, d.notice]] : [])),
           plan_tiers: config.plan_tiers,
           scheduler_installed: config.scheduler_installed,
         },
@@ -430,46 +401,67 @@ async function runShareCommand(
     return;
   }
 
-  const token = options.token ?? (await readContributorToken(paths)) ?? (await authorizeViaGitHubDeviceFlow(apiBaseUrl, io));
-  if (token === null) {
-    process.exitCode = 1;
+  if (options.updates !== undefined && !["on", "off"].includes(options.updates)) {
+    io.stderr("Use --updates on or --updates off.");
+    process.exitCode = 2;
     return;
   }
-
-  await writeContributorToken(paths, token);
-  const nextTiers = await resolveUpdatedPlanTiers({ ...config.plan_tiers }, options, io);
-
-  let schedulerInstalled = config.scheduler_installed;
-  if (options.skipScheduler !== true) {
-    const sched = await installScheduledRunner(paths);
-    schedulerInstalled = sched.artifact.files.length > 0;
+  const nextTiers = resolveUpdatedPlanTiers(config.plan_tiers, options);
+  if (!nextTiers) {
+    io.stderr("Specify a matching --provider and --tier, or use --tier auto to restore detection.");
+    process.exitCode = 2;
+    return;
+  }
+  if (!(await readSigningKey(paths))) {
+    await writeSigningKey(paths, generateKeyPairSync("ed25519").privateKey.export({format: "der", type: "pkcs8"}).toString("hex"));
   }
 
-  await writeConfig(paths, {
+  let enabled: CliConfig = {
     ...config,
+    auto_updates: options.updates === undefined ? config.auto_updates !== false : options.updates === "on",
     api_base_url: apiBaseUrl,
     sharing_enabled: true,
     plan_tiers: nextTiers,
-    scheduler_installed: schedulerInstalled,
-  });
+  };
+  const detected = await detectInstalledClis(paths);
+  showHarnesses(io, detected);
+  if ((!options.provider || options.provider === "claude") && hasClaude(detected)) {
+    enabled = await configureClaude(paths, enabled, io);
+  }
+  const schedulerInstalled = await configureChecks(paths, enabled, !options.skipScheduler, detected, io);
 
-  io.stdout("Community sharing enabled. Scheduled 15-minute sync is ready (0 MB idle RAM).");
-  io.stdout("Inspect uploads anytime with `quotanerf log`, or pause with `quotanerf share disable`.");
+  io.stdout("Community sharing enabled.");
+  if (!options.skipScheduler && !schedulerInstalled) reportScheduleFailure(io);
+  if (schedulerInstalled) {
+    io.stdout("Automatic checks run every 15 minutes.");
+    if (enabled.auto_updates !== false) io.stdout("Signed collector updates run daily. Turn them off with `npx -y quotanerf updates off`.");
+  }
+  io.stdout("Inspect uploads with `npx -y quotanerf log` or pause with `npx -y quotanerf share disable`.");
 }
 
 async function runClaudeHookCommand(paths: CliPaths, io: CliIo, chainCmd?: string): Promise<void> {
   const stdinText = await io.readStdin();
-  await recordClaudeStatusLineSnapshot(stdinText, paths.claudeQuotaFile).catch(() => 0);
+  const snapshot = recordClaudeStatusLineSnapshot(stdinText, paths.claudeQuotaFile, undefined, async () => {
+    const config = await readConfig(paths);
+    if (!config.plan_tiers.claude) return detectClaudePlan();
+    return undefined;
+  }).catch(() => 0);
 
   if (chainCmd !== undefined && chainCmd.trim().length > 0) {
     await new Promise<void>((resolve) => {
-      const child = spawn(chainCmd, { shell: true, stdio: ["pipe", "inherit", "inherit"] });
-      child.stdin.write(stdinText);
-      child.stdin.end();
+      const child = spawn(chainCmd, { shell: true, windowsHide: true, stdio: ["pipe", "inherit", "inherit"] });
+      // Static status lines can exit before reading stdin. Still wait for their output to finish.
+      child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EPIPE" && error.code !== "EOF" && error.code !== "ECONNRESET") {
+          io.stderr("Couldn’t forward Claude input to the existing status line.");
+        }
+      });
+      child.stdin.end(stdinText);
       child.on("close", () => resolve());
       child.on("error", () => resolve());
     });
   }
+  await snapshot;
 }
 
 async function runUninstallCommand(
@@ -484,7 +476,7 @@ async function runUninstallCommand(
       return;
     }
     const confirmed = await prompts.confirm({
-      message: "Remove QuotaNerf scheduler, local state, config, and Claude statusLine hook?",
+      message: "Remove QuotaNerf scheduler, local state, config, and QuotaNerf status line hooks?",
       initialValue: false,
     });
     if (confirmed !== true) {
@@ -494,12 +486,14 @@ async function runUninstallCommand(
   }
 
   const config = await readConfig(paths);
-  await uninstallScheduledRunner(paths);
+  await configureAgyStatus(paths.antigravitySettingsFile, resolveSchedulerInvocation(paths).argv[0]!, false)
+    .catch(() => io.stderr("Couldn’t check Antigravity settings. Remove the QuotaNerf status line if present."));
+  await uninstallScheduledRunner(paths, undefined, config.scheduler_installed);
   const restoredClaude = await removeClaudeStatusLineHook(
     paths.claudeSettingsFile,
     config.claude_original_statusline,
   );
-  await clearContributorToken(paths);
+  await clearSigningKey(paths);
   await rm(paths.configDir, { recursive: true, force: true });
   await rm(paths.dataDir, { recursive: true, force: true });
 
@@ -592,26 +586,40 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     },
   });
 
+  const updatesCommand = define({
+    name: "updates",
+    description: "Turn daily signed collector updates on or off",
+    run: async (ctx) => {
+      const mode = ctx.positionals[0] === "updates" ? ctx.positionals[1] : ctx.positionals[0];
+      if (mode !== "on" && mode !== "off") {
+        io.stderr("Run npx -y quotanerf updates on or npx -y quotanerf updates off.");
+        process.exitCode = 2;
+        return;
+      }
+      const config = await readConfig(paths);
+      await writeConfig(paths, { ...config, auto_updates: mode === "on" });
+      io.stdout(`Automatic collector updates are ${mode}.`);
+    },
+  });
+
   const shareCommand = define({
     name: "share",
     description: "Manage opt-in anonymous community sharing (enable | disable | status)",
     args: {
-      "no-input": { type: "boolean", description: "Disable interactive prompts" },
       "api-url": { type: "string", description: "Override API base URL" },
-      token: { type: "string", description: "Use an existing contributor token" },
       provider: { type: "string", description: "Provider to assign plan tier" },
       tier: { type: "string", description: "Plan tier enum for --provider" },
+      updates: { type: "string", description: "Daily signed collector updates (on or off)" },
       "skip-scheduler": { type: "boolean", description: "Do not install OS scheduled task" },
     },
     run: async (ctx) => {
       // gunshi includes the subcommand token at positionals[0].
       const action = (ctx.positionals[0] === "share" ? ctx.positionals[1] : ctx.positionals[0]) ?? "status";
       await runShareCommand(paths, io, action, {
-        noInput: ctx.values["no-input"] === true,
         apiUrl: ctx.values["api-url"],
-        token: ctx.values.token,
         provider: ctx.values.provider,
         tier: ctx.values.tier,
+        updates: ctx.values.updates,
         skipScheduler: ctx.values["skip-scheduler"] === true,
       });
     },
@@ -659,74 +667,6 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     },
   });
 
-  const canaryCommand = define({
-    name: "canary",
-    description: "Run a deterministic signed Canary benchmark",
-    args: {
-      provider: { type: "string", description: "Provider (codex | claude | antigravity)", default: "codex" },
-      tier: { type: "string", description: "Override plan tier" },
-      window: { type: "string", description: "Window type (5h | 7d)", default: "5h" },
-      "cache-state": { type: "string", description: "Cache state (cold | warm)", default: "cold" },
-      effort: { type: "string", description: "Reasoning effort", default: "high" },
-      "dry-run": { type: "boolean", description: "Sign and print Canary JSON without uploading" },
-      force: { type: "boolean", description: "Bypass 10-minute exclusive-window idle guard" },
-      "api-url": { type: "string", description: "Override API base URL" },
-    },
-    run: async (ctx) => {
-      const config = await readConfig(paths);
-      const signingSecret = process.env["QUOTANERF_CANARY_SECRET"];
-      if (signingSecret === undefined || signingSecret.trim().length < 8) {
-        io.stderr("Set QUOTANERF_CANARY_SECRET (>= 8 chars) before running a canary benchmark.");
-        process.exitCode = 1;
-        return;
-      }
-
-      const parsedProvider = Schema.decodeUnknownOption(Provider)(ctx.values.provider ?? "codex");
-      const parsedWindow = Schema.decodeUnknownOption(WindowType)(ctx.values.window ?? "5h");
-      const parsedCache = Schema.decodeUnknownOption(CacheState)(ctx.values["cache-state"] ?? "cold");
-      const parsedEffort = Schema.decodeUnknownOption(ReasoningEffort)(ctx.values.effort ?? "high");
-      const parsedTier =
-        ctx.values.tier !== undefined ? Schema.decodeUnknownOption(PlanTier)(ctx.values.tier) : Option.none();
-
-      if (
-        Option.isNone(parsedProvider) ||
-        Option.isNone(parsedWindow) ||
-        Option.isNone(parsedCache) ||
-        Option.isNone(parsedEffort)
-      ) {
-        io.stderr("Invalid canary flag value. Check --provider, --window, --cache-state, and --effort.");
-        process.exitCode = 2;
-        return;
-      }
-
-      const result = await runCanaryBenchmark({
-        provider: parsedProvider.value,
-        planTier: Option.isSome(parsedTier) ? parsedTier.value : undefined,
-        windowType: parsedWindow.value,
-        cacheState: parsedCache.value,
-        reasoningEffort: parsedEffort.value,
-        machineId: config.machine_id,
-        signingSecret,
-        paths,
-        force: ctx.values.force === true,
-      });
-
-      if (ctx.values["dry-run"] === true) {
-        io.stdout(JSON.stringify(result, null, 2));
-        return;
-      }
-
-      const ingest = await Effect.runPromise(
-        uploadCanarySubmission({
-          apiBaseUrl: ctx.values["api-url"] ?? config.api_base_url,
-          submission: result.submission,
-          sentLogFile: paths.sentLogFile,
-        }),
-      );
-      io.stdout(JSON.stringify({ canary: result.submission.prompt_id, ingest }, null, 2));
-    },
-  });
-
   const uninstallCommand = define({
     name: "uninstall",
     description: "Remove scheduler, local state, config, and Claude statusLine hook",
@@ -744,7 +684,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
 
   await cli([...argv], entryCommand, {
     name: "quotanerf",
-    version: "0.1.0",
+    version: "0.1.1",
     description: "Privacy-first AI subscription quota and silent-nerf tracker",
     renderHeader: null,
     subCommands: {
@@ -753,9 +693,9 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
       inspect: inspectCommand,
       sync: syncCommand,
       share: shareCommand,
+      updates: updatesCommand,
       log: logCommand,
       hook: hookCommand,
-      canary: canaryCommand,
       uninstall: uninstallCommand,
     },
   });

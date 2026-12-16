@@ -1,16 +1,13 @@
-import { defineConfig } from "tsdown";
+import { defineConfig, type UserConfig } from "tsdown";
 
-export default defineConfig({
-  entry: {
-    bin: "src/bin.ts",
-    index: "src/index.ts",
-  },
-  format: ["esm"],
-  target: "node22",
-  sourcemap: true,
-  clean: true,
-  dts: false,
-  banner: {
-    js: "#!/usr/bin/env node",
-  },
-});
+// Keep the scheduled executable portable when the npx cache is cleared.
+export default defineConfig(
+  ["bin", "index"].map((name): UserConfig => ({
+    entry: { [name]: `src/${name}.ts` },
+    format: "esm",
+    target: "node22",
+    deps: { alwaysBundle: [/.*/], onlyBundle: false },
+    banner: { js: name === "bin" ? "#!/usr/bin/env node" : "" },
+    dts: false,
+  })),
+);

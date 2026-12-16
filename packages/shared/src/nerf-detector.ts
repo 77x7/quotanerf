@@ -1,10 +1,8 @@
 import {
   estimateBurstImpliedUsd,
   estimateWindowValue,
-  groupImpliedUsdByContributor,
   median,
   percentDelta,
-  type QuotaObservation,
 } from "./estimator.ts";
 import { filterMadOutliers } from "./filters.ts";
 import {
@@ -22,68 +20,73 @@ import {
 
 export const NERF_SHIFT_THRESHOLD_PCT = -15;
 export const COMMUNITY_QUORUM_CONTRIBUTORS = 25;
-export const CANARY_MIN_RUNS_FOR_CONFIRMATION = 2;
 
 export interface NerfDetectionInput {
   readonly provider: Provider;
   readonly planTier: PlanTier;
   readonly windowType: WindowType;
+  readonly weights?: ReadonlyMap<string, number>;
   readonly baselineBursts: ReadonlyArray<StoredBurst>;
   readonly recentBursts: ReadonlyArray<StoredBurst>;
   readonly nowIso: string;
 }
 
-interface ContributorShiftStats {
-  readonly shifted: number;
-  readonly total: number;
-  readonly matchedDeltaPct: number | null;
+// Every accepted installation counts immediately at weight 1.
+export function reporterWeights(history: readonly StoredBurst[], _nowIso: string) {
+  const weights = new Map<string, number>();
+  for (const row of history) {
+    if (row.status !== "accepted") continue;
+    weights.set(row.contributor_hash, 1);
+  }
+  return weights;
 }
 
-function analyzeContributorShifts(
-  baselineObs: ReadonlyArray<QuotaObservation>,
-  recentObs: ReadonlyArray<QuotaObservation>,
-  baselineRefUsd: number,
-  provider: Provider,
-): ContributorShiftStats {
-  const baseMap = groupImpliedUsdByContributor(baselineObs, provider);
-  const recentMap = groupImpliedUsdByContributor(recentObs, provider);
-
-  let shifted = 0;
-  const pairedDeltas: Array<number> = [];
-  for (const [contrib, vals] of recentMap.entries()) {
-    const recentMed = median(vals);
-    const personal = baseMap.get(contrib);
-    const personalMed = personal !== undefined && personal.length > 0 ? median(personal) : null;
-    if (personalMed !== null && personalMed > 0) {
-      pairedDeltas.push(((recentMed - personalMed) / personalMed) * 100);
-    }
-    const refUsd = personalMed ?? baselineRefUsd;
-    if (refUsd > 0 && ((recentMed - refUsd) / refUsd) * 100 <= NERF_SHIFT_THRESHOLD_PCT) {
-      shifted += 1;
+// Compare like workloads, then collapse all matching models into one vote per installation.
+export function pairedChanges(base: readonly StoredBurst[], recent: readonly StoredBurst[], weights: ReadonlyMap<string, number>) {
+  const groups = new Map<string, {id: string; before: StoredBurst[]; after: StoredBurst[]}>();
+  for (const [rows, side] of [[base, "before"], [recent, "after"]] as const) {
+    for (const row of rows) {
+      const id = row.contributor_hash;
+      if (!weights.get(id) || row.status !== "accepted") continue;
+      const key = JSON.stringify([id, row.provider, row.plan_tier, row.window_type, row.model, row.reasoning_effort]);
+      const group = groups.get(key) ?? {id, before: [], after: []};
+      group[side].push(row);
+      groups.set(key, group);
     }
   }
-
+  const deltas = new Map<string, number[]>();
+  const baselineRows: StoredBurst[] = [];
+  const recentRows: StoredBurst[] = [];
+  const value = (row: StoredBurst) => estimateBurstImpliedUsd(row, row.provider);
+  for (const {id, before, after} of groups.values()) {
+    if (!before.length || !after.length) continue;
+    const previous = median(before.map(value));
+    const current = median(after.map(value));
+    if (previous <= 0 || current <= 0) continue;
+    baselineRows.push(...before);
+    recentRows.push(...after);
+    const list = deltas.get(id) ?? [];
+    list.push((current / previous - 1) * 100);
+    deltas.set(id, list);
+  }
+  const votes = Array.from(deltas, ([id, values]) => ({id, delta: median(values), weight: weights.get(id)!}))
+    .sort((a,b) => a.delta - b.delta);
+  const shifted = votes.filter(v => v.delta <= NERF_SHIFT_THRESHOLD_PCT);
+  const sum = (items: typeof votes) => items.reduce((total, vote) => total + vote.weight, 0);
+  let remaining = sum(votes) / 2;
+  const midpoint = votes.find(v => (remaining -= v.weight) <= 0);
   return {
-    shifted,
-    total: recentMap.size,
-    matchedDeltaPct: pairedDeltas.length > 0 ? Number(median(pairedDeltas).toFixed(2)) : null,
+    baselineRows, recentRows, total: votes.length, shifted: shifted.length,
+    influence: Number(sum(shifted).toFixed(2)),
+    matchedDeltaPct: midpoint ? Number(midpoint.delta.toFixed(2)) : null,
   };
 }
 
 function evaluateSeverity(params: {
-  readonly canaryChangePct: number | null;
-  readonly recentCanaryCount: number;
   readonly communityChangePct: number;
   readonly shiftedContributors: number;
   readonly nonOverlappingCi: boolean;
 }): AlertSeverity {
-  if (
-    params.canaryChangePct !== null &&
-    params.canaryChangePct <= NERF_SHIFT_THRESHOLD_PCT &&
-    params.recentCanaryCount >= CANARY_MIN_RUNS_FOR_CONFIRMATION
-  ) {
-    return "canary_confirmed";
-  }
   if (
     params.communityChangePct <= NERF_SHIFT_THRESHOLD_PCT &&
     params.shiftedContributors >= COMMUNITY_QUORUM_CONTRIBUTORS &&
@@ -92,8 +95,8 @@ function evaluateSeverity(params: {
     return "community_quorum";
   }
   if (
-    (params.canaryChangePct !== null && params.canaryChangePct <= NERF_SHIFT_THRESHOLD_PCT) ||
-    (params.communityChangePct <= NERF_SHIFT_THRESHOLD_PCT && params.shiftedContributors >= 5)
+    params.communityChangePct <= NERF_SHIFT_THRESHOLD_PCT &&
+    params.shiftedContributors >= 5
   ) {
     return "watching";
   }
@@ -102,60 +105,46 @@ function evaluateSeverity(params: {
 
 /**
  * Compare a rolling 7-day baseline against the last 6 hours to detect silent quota nerfs.
- * Only triggers a public alert when either an unforgeable Canary confirms the drop
- * across >=2 runs, or >=25 independent contributors shift with non-overlapping 95% CIs.
+ * Only triggers a confirmed public alert when >=25 independent contributors shift with non-overlapping 95% CIs.
  */
 export function detectNerfShift(input: NerfDetectionInput): NerfAlert | null {
   const baseCommunity = filterMadOutliers(
-    input.baselineBursts.filter((b) => !b.is_canary && b.status === "accepted"),
+    input.baselineBursts.filter((b) => b.status === "accepted"),
     input.provider,
   ).accepted;
   const recentCommunity = filterMadOutliers(
-    input.recentBursts.filter((b) => !b.is_canary && b.status === "accepted"),
+    input.recentBursts.filter((b) => b.status === "accepted"),
     input.provider,
   ).accepted;
 
-  const baseCanary = input.baselineBursts.filter((b) => b.is_canary && b.status === "accepted");
-  const recentCanary = input.recentBursts.filter((b) => b.is_canary && b.status === "accepted");
+  const weights = input.weights ?? reporterWeights([...input.baselineBursts, ...input.recentBursts], input.nowIso);
+  const shifts = pairedChanges(baseCommunity, recentCommunity, weights);
+  const baseEst = estimateWindowValue(shifts.baselineRows, input.provider, { bootstrapSamples: 80, seed: 41 });
+  const recentEst = estimateWindowValue(shifts.recentRows, input.provider, { bootstrapSamples: 80, seed: 43 });
 
-  const baseEst = estimateWindowValue(baseCommunity, input.provider, { bootstrapSamples: 80, seed: 41 });
-  const recentEst = estimateWindowValue(recentCommunity, input.provider, { bootstrapSamples: 80, seed: 43 });
-
-  const baseCanaryVals = baseCanary.map((b) => estimateBurstImpliedUsd(b, input.provider)).filter((v) => v > 0);
-  const recentCanaryVals = recentCanary.map((b) => estimateBurstImpliedUsd(b, input.provider)).filter((v) => v > 0);
-
-  const canaryBaselineUsd = baseCanaryVals.length > 0 ? Number(median(baseCanaryVals).toFixed(2)) : null;
-  const canaryCurrentUsd = recentCanaryVals.length > 0 ? Number(median(recentCanaryVals).toFixed(2)) : null;
-  const canaryChangePct = percentDelta(canaryCurrentUsd, canaryBaselineUsd);
-
-  const baselineUsd = baseEst?.q25Usd ?? canaryBaselineUsd;
-  const currentUsd = recentEst?.q25Usd ?? canaryCurrentUsd;
+  const baselineUsd = baseEst?.q25Usd ?? null;
+  const currentUsd = recentEst?.q25Usd ?? null;
   const changePct = percentDelta(currentUsd, baselineUsd);
   if (baselineUsd === null || currentUsd === null || changePct === null) {
     return null;
   }
 
-  const shifts = analyzeContributorShifts(baseCommunity, recentCommunity, baselineUsd, input.provider);
   const nonOverlappingCi =
     baseEst !== null && recentEst !== null ? recentEst.ci95HighUsd < baseEst.ci95LowUsd : false;
 
   const severity = evaluateSeverity({
-    canaryChangePct,
-    recentCanaryCount: recentCanaryVals.length,
-    communityChangePct: changePct,
-    shiftedContributors: shifts.shifted,
+    communityChangePct: shifts.matchedDeltaPct ?? 0,
+    shiftedContributors: shifts.influence,
     nonOverlappingCi,
   });
 
   if (severity === "normal") return null;
 
-  const primaryDelta = canaryChangePct !== null && severity === "canary_confirmed" ? canaryChangePct : changePct;
+  const primaryDelta = shifts.matchedDeltaPct ?? changePct;
   const qualifier =
-    severity === "canary_confirmed"
-      ? `Confirmed by ${recentCanaryVals.length} canary runs`
-      : severity === "community_quorum"
-        ? `${shifts.shifted} of ${shifts.total} independent contributors shifted`
-        : `Early shift across ${shifts.shifted} contributors`;
+    severity === "community_quorum"
+      ? `${shifts.shifted} of ${shifts.total} matched installations shifted`
+      : `Early shift across ${shifts.shifted} contributors`;
 
   return {
     id: `${input.provider}:${input.planTier}:${input.windowType}:${input.nowIso.slice(0, 13)}`,
@@ -166,10 +155,7 @@ export function detectNerfShift(input: NerfDetectionInput): NerfAlert | null {
     detected_at: input.nowIso,
     baseline_7d_usd: baselineUsd,
     current_6h_usd: currentUsd,
-    change_pct: changePct,
-    canary_baseline_usd: canaryBaselineUsd,
-    canary_current_usd: canaryCurrentUsd,
-    canary_change_pct: canaryChangePct,
+    change_pct: primaryDelta,
     shifted_contributors: shifts.shifted,
     total_contributors: shifts.total,
     matched_delta_pct: shifts.matchedDeltaPct,
@@ -223,7 +209,7 @@ export function buildPeakOffPeakHeatmap(
 
       const contributors = new Set(list.map((b) => b.contributor_hash)).size;
       const vals = list.map((b) => estimateBurstImpliedUsd(b, provider)).filter((v) => v > 0);
-      const cellUsd = vals.length >= 2 ? Number(median(vals).toFixed(2)) : null;
+      const cellUsd = vals.length >= 1 ? Number(median(vals).toFixed(2)) : null;
       cells.push({
         day_of_week: day,
         utc_hour: hour,

@@ -71,7 +71,7 @@ export function httpAlertWebhookLayer(webhookUrl: string | undefined): Layer.Lay
 export class InMemoryRateLimiter {
   private readonly buckets = new Map<string, Array<number>>();
   private readonly maxRequests: number;
-  private readonly windowMs: number;
+  readonly windowMs: number;
 
   constructor(maxRequests = 60, windowMs = 60_000) {
     this.maxRequests = maxRequests;

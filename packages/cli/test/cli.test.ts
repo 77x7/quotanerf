@@ -1,29 +1,36 @@
+import { createDefaultConfig } from "../src/config.ts";
+import { claudePlanFromStatus, detectClaudePlan } from "../src/parsers/claude.ts";
+import { generateKeyPairSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { configureAgyStatus } from "../src/parsers/antigravity.ts";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import { Option, Schema } from "effect";
-import { TelemetryBatchRequest, verifyCanarySignature, canonicalCanaryMessage } from "@quotanerf/shared";
+import { TelemetryBatchRequest } from "@quotanerf/shared";
 import {
   assertPathNotCredential,
   buildSchedulerArtifacts,
   buildSettledBursts,
   installClaudeStatusLineHook,
   parseAgyUsageOutput,
+  pollAgyUsageCli,
   readState,
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
   resolveCliPaths,
   resolveSchedulerInvocation,
-  runCanaryBenchmark,
   runCli,
   scanAntigravityLogs,
+  scanAppendedLines,
   scanClaudeLogs,
   scanCodexLogs,
   scanLocalProviders,
+  STREAM_CHUNK_BYTES,
   writeConfig,
-  writeContributorToken,
+  writeSigningKey,
+  writeSchedulerFiles,
   writeState,
   type CliIo,
 } from "../src/index.ts";
@@ -207,7 +214,7 @@ describe("Codex CLI incremental rollout parser", () => {
     expect(scan3.turns).toHaveLength(1);
     expect(scan3.turns[0]?.cli_version).toBe("0.173.0");
 
-    // Full burst build across both snapshots produces a strict numbers-only 5h burst
+    // A single turn can measure both quota windows independently.
     const fullScan = await scanCodexLogs({
       sessionsDir: paths.codexSessionsDir,
       cursors: new Map(),
@@ -220,15 +227,178 @@ describe("Codex CLI incremental rollout parser", () => {
       turns: fullScan.turns,
       quotas: fullScan.quotas,
     });
-    expect(bursts).toHaveLength(1);
-    expect(bursts[0]?.payload.delta_pct).toBe(7);
-    expect(bursts[0]?.payload.delta_input_tokens).toBe(50_000);
-    expect(bursts[0]?.payload.delta_cached_tokens).toBe(170_000);
+    expect(bursts).toHaveLength(2);
+    for (const { payload } of bursts) {
+      expect(payload.delta_pct).toBe(payload.window_type === "5h" ? 7 : 1);
+      expect(payload.delta_input_tokens).toBe(50_000);
+      expect(payload.delta_cached_tokens).toBe(170_000);
+    }
+    expect(new Set(bursts.map(b => b.payload.window_type))).toEqual(new Set(["5h", "7d"]));
     expect(JSON.stringify(bursts)).not.toContain("private-repo");
+    const mixed = buildSettledBursts({
+      provider: "codex",
+      machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+      turns: [...fullScan.turns, { ...scan3.turns[0]!, model: "gpt-new", input_tokens: 1 }],
+      quotas: fullScan.quotas,
+    });
+    expect(mixed[0]?.payload.model).toBe("mixed");
+    await appendFile(rollout, appendedLine.replace('"pro"', '"prolite"') + "\n");
+    const lite = await scanCodexLogs({ sessionsDir: paths.codexSessionsDir, cursors });
+    expect(lite.detectedPlanTier).toBe("pro_100");
+  });
+});
+
+describe("Harness detection", () => {
+  it("preserves Antigravity settings, including a replacement status line", async () => {
+    const home = await makeTempWorkspace();
+    const file = path.join(home, "settings.json");
+    const runner = path.join(home, "data space", "quotanerf-sync.exe");
+    await writeFile(file, JSON.stringify({ model: "gemini" }));
+    expect(await configureAgyStatus(file, runner, true)).toBe(true);
+    expect(await configureAgyStatus(file, runner, true)).toBe(true);
+    expect(await configureAgyStatus(file, runner, false)).toBe(true);
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ model: "gemini" });
+    const custom = JSON.stringify({ statusLine: { command: "my-custom-status" } });
+    await writeFile(file, custom);
+    expect(await configureAgyStatus(file, runner, true)).toBe(false);
+    expect(await configureAgyStatus(file, runner, false)).toBe(false);
+    expect(await readFile(file, "utf8")).toBe(custom);
+  });
+
+  it.skipIf(process.platform === "win32")("distinguishes a broken Claude command from a usable npm launcher", async () => {
+    const homeDir = await makeTempWorkspace();
+    const paths = resolveCliPaths({
+      homeDir, configDir: path.join(homeDir, "config"), dataDir: path.join(homeDir, "data"),
+      claudeConfigDir: path.join(homeDir, "claude-data"),
+    });
+    const root = path.join(homeDir, "node_modules/@anthropic-ai/claude-code");
+    await mkdir(path.join(root, "bin"), { recursive: true });
+    const stub = path.join(root, "bin/claude.exe");
+    await writeFile(stub, "#!/bin/sh\necho 'Error: claude native binary not installed.' >&2\nexit 126\n", { mode: 0o755 });
+    await symlink(stub, path.join(homeDir, "claude"));
+    const previousPath = process.env["PATH"];
+    try {
+      process.env["PATH"] = homeDir;
+      const status = async () => {
+        const channel = createBufferedIo();
+        await runCli(["share", "status"], { paths, io: channel.io });
+        return JSON.parse(channel.out.join(""));
+      };
+      const broken = await status();
+      expect(broken.harnesses.claude).toBe("broken");
+      expect(broken.harness_notices.claude).toContain("claude --version");
+      await writeFile(path.join(root, "cli-wrapper.cjs"), `
+        console.log(process.argv[2] === "--version" ? "2.1.348" : JSON.stringify({loggedIn:true,subscriptionType:"team"}));
+      `);
+      const recovered = await status();
+      expect(recovered.harnesses.claude).toBe("cli");
+      expect(recovered.harness_notices.claude).toContain("npm launcher");
+      expect(await detectClaudePlan()).toBe("claude_team");
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
+  });
+
+  it("reports all providers, including data-only and missing harnesses, and rechecks status", async () => {
+    const homeDir = await makeTempWorkspace();
+    const paths = resolveCliPaths({
+      homeDir,
+      configDir: path.join(homeDir, "config"),
+      dataDir: path.join(homeDir, "data"),
+      codexHome: path.join(homeDir, "codex"),
+      claudeConfigDir: path.join(homeDir, "claude"),
+      antigravityHome: path.join(homeDir, "agy"),
+    });
+    const previousPath = process.env["PATH"];
+    try {
+      process.env["PATH"] = homeDir;
+      await mkdir(paths.codexSessionsDir, { recursive: true });
+      const setup = createBufferedIo();
+      await runCli(["share", "enable", "--skip-scheduler"], { paths, io: setup.io });
+      expect(setup.out.slice(0, 3)).toEqual([
+        "  Codex         Local data only",
+        "  Claude Code   Not detected",
+        "  Antigravity   Not detected",
+      ]);
+
+      await mkdir(paths.antigravityBrainDir, { recursive: true });
+      const status = createBufferedIo();
+      await runCli(["share", "status"], { paths, io: status.io });
+      expect(JSON.parse(status.out.join("")).harnesses).toEqual({
+        codex: "data_only", claude: "not_detected", antigravity: "data_only",
+      });
+      expect(status.out.join("")).not.toContain(homeDir);
+      expect(JSON.parse(status.out.join("")).collection.providers.codex).toMatchObject({
+        status: "Waiting for a quota reading.", last_upload_at: null, queued: 0,
+      });
+
+      const root = path.join(homeDir, ".t3", "tools", "antigravity-acp", process.platform + "-" + process.arch);
+      const release = "a".repeat(64);
+      const dir = path.join(root, "versions", release);
+      await mkdir(dir, { recursive: true });
+      await copyFile(process.execPath, path.join(dir, process.platform === "win32" ? "agy.exe" : "agy"));
+      for (const [releaseId, expected] of [[release, "cli"], ["../outside", "data_only"], ["b".repeat(64), "data_only"]]) {
+        await writeFile(path.join(root, "active.json"), JSON.stringify({ releaseId }));
+        const next = createBufferedIo();
+        await runCli(["share", "status"], { paths, io: next.io });
+        expect(JSON.parse(next.out.join("")).harnesses.antigravity).toBe(expected);
+      }
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
   });
 });
 
 describe("Claude Code streaming deduplication and statusLine hook", () => {
+  it("only attributes known Claude subscriptions from signed-in status", () => {
+    const plan = (subscriptionType: string, planTier = "other", loggedIn = true) =>
+      claudePlanFromStatus(JSON.stringify({ loggedIn, subscriptionType, planTier }));
+    expect(plan("team")).toBe("claude_team");
+    expect(plan("pro")).toBe("claude_pro_20");
+    expect(plan("max", "max_5x")).toBe("claude_max_100");
+    expect(plan("max", "max_20x")).toBe("claude_max_200");
+    expect(plan("max")).toBeUndefined();
+    expect(plan("team", "other", false)).toBeUndefined();
+    expect(claudePlanFromStatus("invalid")).toBeUndefined();
+  });
+
+  it("enables sharing without prompting, keeps the status line and restores it on uninstall", async () => {
+    const paths = resolveCliPaths({ homeDir: await makeTempWorkspace() });
+    await mkdir(paths.claudeProjectsDir, { recursive: true });
+    const settings = { theme: "dark", statusLine: { type: "command", command: "my-status", padding: 3, refreshInterval: 10 } };
+    await writeFile(paths.claudeSettingsFile, JSON.stringify(settings));
+    const { io } = createBufferedIo();
+    const enable = () => runCli(["share", "enable", "--skip-scheduler"], { paths, io });
+    await enable();
+    const wrapped = JSON.parse(await readFile(paths.claudeSettingsFile, "utf8"));
+    expect(wrapped.statusLine.command).toContain("quotanerf hook claude-statusline");
+    expect(wrapped.statusLine.padding).toBe(3);
+    await enable();
+    expect(JSON.parse(await readFile(paths.claudeSettingsFile, "utf8"))).toEqual(wrapped);
+    await runCli(["uninstall", "--force"], { paths, io });
+    expect(JSON.parse(await readFile(paths.claudeSettingsFile, "utf8"))).toEqual(settings);
+  });
+
+  it("leaves invalid Claude settings untouched while enabling other providers", async () => {
+    const paths = resolveCliPaths({ homeDir: await makeTempWorkspace() });
+    await mkdir(paths.claudeProjectsDir, { recursive: true });
+    await writeFile(paths.claudeSettingsFile, "{");
+    const { io, err } = createBufferedIo();
+    await runCli(["share", "enable", "--skip-scheduler"], { paths, io });
+    expect(err.join("")).toContain("Claude Code tracking was skipped");
+    expect(await readFile(paths.claudeSettingsFile, "utf8")).toBe("{");
+    expect(JSON.parse(await readFile(paths.configFile, "utf8")).sharing_enabled).toBe(true);
+  });
+
+  it("handles a status line that exits without reading Claude input", async () => {
+    const paths = resolveCliPaths({ homeDir: await makeTempWorkspace() });
+    const { io, err } = createBufferedIo(JSON.stringify({ ignored: "x".repeat(1024 * 1024) }));
+    await runCli(["hook", "claude-statusline", "--chain", 'node -e "process.exit(0)"'], { paths, io });
+    expect(err).toEqual([]);
+  });
+
   it("deduplicates streaming assistant snapshots by message.id and chains/restores settings.json cleanly", async () => {
     const root = await makeTempWorkspace();
     const paths = resolveCliPaths({ homeDir: root });
@@ -333,7 +503,48 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
   });
 });
 
-describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () => {
+describe("Antigravity parser, CLI commands, and scheduler", () => {
+  it("builds 15-minute scheduler jobs and runs an isolated local sync", async () => {
+    const root = await makeTempWorkspace();
+    const paths = resolveCliPaths({ homeDir: root });
+    const darwinSched = buildSchedulerArtifacts("darwin", paths);
+    expect(darwinSched.files[0]?.content).toContain("<integer>900</integer>");
+    expect(darwinSched.files[0]?.content).toContain("quotanerf-sync");
+    expect(darwinSched.files[0]?.content).toContain("<key>PATH</key>");
+    const linuxSched = buildSchedulerArtifacts("linux", paths, {
+      argv: ["/opt/Node runtime/bin/node", "/opt/Quota Nerf/bin.mjs", "sync"],
+      envPath: "/opt/Node runtime/bin:/usr/bin",
+    });
+    expect(linuxSched.files[0]?.content).toContain('ExecStart="/opt/Node runtime/bin/node" "/opt/Quota Nerf/bin.mjs" sync');
+    expect(linuxSched.files[0]?.content).toContain('Environment="PATH=');
+    expect(linuxSched.files[1]?.content).toContain("OnActiveSec=1s");
+    expect(linuxSched.files[1]?.content).toContain("OnUnitActiveSec=15min");
+    expect(darwinSched.files[0]?.content).toContain("<key>RunAtLoad</key>");
+    const winSched = buildSchedulerArtifacts("win32", paths);
+    expect(winSched.enableCommand).toContain("schtasks");
+    expect(winSched.startCommand).toEqual(["schtasks", "/Run", "/TN", "QuotaNerfSync"]);
+    const invocation = {
+      argv: ["C:/User Files/QuotaNerf/quotanerf-sync.exe"],
+      envPath: "C:/Program Files/agy;C:/Windows",
+    };
+    const spaced = buildSchedulerArtifacts("win32", paths, invocation);
+    expect(spaced.enableCommand[spaced.enableCommand.indexOf("/TR") + 1]).toBe(
+      '"C:/User Files/QuotaNerf/quotanerf-sync.exe"',
+    );
+    expect(spaced.files).toEqual([
+      {
+        path: path.join(paths.dataDir, "quotanerf-sync.json"),
+        content: JSON.stringify({ configDir: paths.configDir, envPath: invocation.envPath }),
+      },
+    ]);
+
+    const missing = resolveSchedulerInvocation(paths, { source: path.join(root, "missing") });
+    await expect(writeSchedulerFiles(paths, missing, darwinSched)).rejects.toThrow("no native runner");
+    const { io, out } = createBufferedIo();
+    await runCli(["sync", "--no-poll-agy", "--json"], { paths, io });
+    expect(JSON.parse(out.join(""))).toMatchObject({ uploaded: false, sharing_enabled: false, payload_count: 0 });
+  });
+
   it("parses agy usage --json, deduplicates transcript_full over transcript, and executes CLI commands", async () => {
     const root = await makeTempWorkspace();
     const paths = resolveCliPaths({ homeDir: root });
@@ -348,6 +559,7 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
               buckets: [
                 { id: "gemini-5h", remaining_fraction: 0.88, reset_time: "2026-12-15T19:00:00Z" },
                 { id: "gemini-weekly", remaining_fraction: 0.74, reset_time: "2026-12-22T07:00:00Z" },
+                { id: "3p-weekly", remaining_fraction: 1.0 },
                 { id: "3p-5h", remaining_fraction: 1.0, reset_time: "1970-01-01T00:00:00Z" },
               ],
             },
@@ -357,6 +569,19 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     });
     const parsedQuotas = parseAgyUsageOutput(agyUsageSample, "2026-12-15T14:00:00Z", "1.5.29");
     expect(parsedQuotas).toHaveLength(2);
+    expect(parsedQuotas[0]?.detected_plan_tier).toBeUndefined();
+    const reset = parsedQuotas.find(q => q.window_type === "7d")!.resets_at_iso;
+    const cached = { tier: "google_ai_ultra_250", reset } as const;
+    const auto = parseAgyUsageOutput(agyUsageSample, "2026-12-15T14:00:00Z", "1.5.29", cached);
+    expect(auto.map(q => q.detected_plan_tier)).toEqual(["google_ai_ultra_250", "google_ai_ultra_250"]);
+    expect(parseAgyUsageOutput(agyUsageSample, "2026-12-15T14:00:00Z", "1.5.29",
+      { ...cached, reset: "2026-12-30T00:00:00Z" })).toEqual(parsedQuotas);
+    const labeled = JSON.parse(agyUsageSample);
+    labeled.command.data.plan = "Free";
+    expect(parseAgyUsageOutput(JSON.stringify(labeled), "2026-12-15T14:00:00Z", "1.5.29", cached)).toEqual(parsedQuotas);
+    labeled.command.data.plan = "Google AI Pro";
+    const readings = parseAgyUsageOutput(JSON.stringify(labeled), "2026-12-15T14:00:00Z", "1.5.29");
+    expect(readings.map(q => q.detected_plan_tier)).toEqual(["google_ai_pro_20", "google_ai_pro_20"]);
     expect(parsedQuotas.find((q) => q.window_type === "5h")?.used_percent).toBe(12);
     expect(parsedQuotas.find((q) => q.window_type === "7d")?.used_percent).toBe(26);
 
@@ -404,6 +629,14 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     await runCli(["init", "--no-input"], { paths, io: initBuf.io });
     expect(initBuf.out.join("\n")).toContain("local-only mode");
 
+    const unknown = createBufferedIo();
+    await runCli(["--dry-run"], { paths, io: unknown.io });
+    expect(JSON.parse(unknown.out.join("\n")).payload_count).toBe(0);
+    const setPlan = async (tier: string) => runCli(
+      ["share", "enable", "--skip-scheduler", "--provider", "antigravity", "--tier", tier],
+      { paths, io: createBufferedIo().io },
+    );
+    await setPlan("google_ai_pro_20");
     const dryBuf = createBufferedIo();
     await runCli(["--dry-run"], { paths, io: dryBuf.io });
     const dryJson = JSON.parse(dryBuf.out.join("\n"));
@@ -418,11 +651,14 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     expect(statsJson.stats).toHaveLength(1);
     expect(statsJson.stats[0].implied_window_q25_usd).toBeGreaterThan(0);
 
+    await setPlan("auto");
+    await runCli(["share", "disable"], { paths, io: createBufferedIo().io });
     // Verify subcommand positional handling for share status/disable and hook claude-statusline
     const shareStatusBuf = createBufferedIo();
     await runCli(["share", "status"], { paths, io: shareStatusBuf.io });
     const shareStatusJson = JSON.parse(shareStatusBuf.out.join("\n"));
     expect(shareStatusJson.sharing_enabled).toBe(false);
+    expect(shareStatusJson.plan_tiers).toEqual({});
 
     const shareDisableBuf = createBufferedIo();
     await runCli(["share", "disable"], { paths, io: shareDisableBuf.io });
@@ -445,69 +681,6 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     });
     expect(hookErr).toHaveLength(0);
     expect(await readFile(paths.claudeQuotaFile, "utf8")).toContain('"used_percent":14.5');
-
-    // Verify cross-platform zero-idle scheduler artifacts
-    const darwinSched = buildSchedulerArtifacts("darwin", paths);
-    expect(darwinSched.files[0]?.content).toContain("<integer>900</integer>");
-    expect(darwinSched.files[0]?.content).toContain(process.execPath);
-    expect(darwinSched.files[0]?.content).toContain("<key>PATH</key>");
-    const linuxSched = buildSchedulerArtifacts("linux", paths);
-    expect(linuxSched.files[0]?.content).toContain(process.execPath);
-    expect(linuxSched.files[0]?.content).toContain('Environment="PATH=');
-    expect(linuxSched.files[1]?.content).toContain("OnUnitActiveSec=15min");
-    const winSched = buildSchedulerArtifacts("win32", paths);
-    expect(winSched.enableCommand).toContain("schtasks");
-    expect(winSched.files[0]?.content).toContain(process.execPath);
-    expect(winSched.files[0]?.content).toContain('set "PATH=');
-
-    // Verify signed Canary benchmark runner with injectable executor
-    const canaryRes = await runCanaryBenchmark({
-      provider: "antigravity",
-      planTier: "google_ai_pro_20",
-      windowType: "5h",
-      cacheState: "cold",
-      reasoningEffort: "high",
-      machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
-      signingSecret: "super-secret-canary-key",
-      paths,
-      force: true,
-      executePrompt: async () => {
-        await appendFile(
-          path.join(logsDir, "transcript_full.jsonl"),
-          JSON.stringify({
-            step_index: 2,
-            source: "MODEL",
-            type: "PLANNER_RESPONSE",
-            created_at: new Date().toISOString(),
-            input_tokens: 9_000,
-            cache_read_tokens: 0,
-            output_tokens: 1_200,
-          }) + "\n",
-          "utf8",
-        );
-        await appendFile(
-          paths.antigravityQuotaFile,
-          JSON.stringify({
-            ts: new Date().toISOString(),
-            window_type: "5h",
-            used_percent: 21.5,
-            resets_at: "2026-12-15T19:00:00Z",
-          }) + "\n",
-          "utf8",
-        );
-      },
-    });
-    expect(canaryRes.submission.payload.delta_pct).toBe(3.5);
-    const verifyMsg = canonicalCanaryMessage(
-      canaryRes.submission.signed_at,
-      canaryRes.submission.nonce,
-      canaryRes.submission.prompt_id,
-      canaryRes.submission.cache_state,
-      canaryRes.submission.payload,
-    );
-    expect(
-      await verifyCanarySignature("super-secret-canary-key", verifyMsg, canaryRes.submission.signature),
-    ).toBe(true);
 
     const uninstallBuf = createBufferedIo();
     await runCli(["uninstall", "--force", "--no-input"], { paths, io: uninstallBuf.io });
@@ -553,14 +726,14 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
             info: {
               total_token_usage: { input_tokens: 100_000, cached_input_tokens: 60_000, output_tokens: 4_000, reasoning_output_tokens: 1_000 },
             },
-            rate_limits: { plan_type: "pro", primary: { used_percent: 12.0, window_minutes: 300, resets_at: 1797361200 } },
+            rate_limits: { plan_type: "pro", primary: { used_percent: 11.0, window_minutes: 300, resets_at: 1797361201 } },
           },
         }),
       ].join("\n") + "\n",
       "utf8",
     );
 
-    // Wakeup 1: delta is only +2% (<5% threshold) -> must keep anchor at 10% and turn in carryover state
+    // Wakeup 1: delta is only +1% (<2% threshold) -> must keep anchor at 10% and turn in carryover state
     const firstWake = await scanLocalProviders({ paths, providers: ["codex"] });
     expect(firstWake.scans[0]?.turns).toHaveLength(1);
     expect(firstWake.bursts).toHaveLength(0);
@@ -594,6 +767,7 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
 
     // 3. Durable pending_uploads retry on HTTP 500 + chunking >32 bursts on HTTP 200
     let failIngest = true;
+    let incompleteAck = false;
     const receivedBatchSizes: Array<number> = [];
     const srv = createServer(async (req, res) => {
       const chunks: Array<Buffer> = [];
@@ -606,6 +780,10 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
       const decoded = Schema.decodeUnknownSync(Schema.fromJsonString(TelemetryBatchRequest))(
         Buffer.concat(chunks).toString("utf8"),
       );
+      if (incompleteAck) {
+        res.end(JSON.stringify({ accepted: 0, diagnostics: 0, excluded: 0, outcomes: [] }));
+        return;
+      }
       receivedBatchSizes.push(decoded.bursts.length);
       res.setHeader("content-type", "application/json");
       res.end(
@@ -627,13 +805,21 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
       sharing_enabled: true,
       api_base_url: "http://127.0.0.1:" + String(port),
     });
-    await writeContributorToken(paths, "qn_test_retry_token");
+    await writeSigningKey(paths, generateKeyPairSync("ed25519").privateKey.export({format:"der",type:"pkcs8"}).toString("hex"));
 
     // Failed sync must keep pending_uploads intact
     await expect(
       runCli(["sync", "--no-poll-agy"], { paths, io: createBufferedIo().io }),
     ).rejects.toThrow();
     expect((await readState(paths)).pending_uploads).toHaveLength(1);
+
+    failIngest = false;
+    incompleteAck = true;
+    const queued = (await readState(paths)).pending_uploads;
+    await expect(runCli(["sync", "--no-poll-agy"], { paths, io: createBufferedIo().io }))
+      .rejects.toThrow(/acknowledge/);
+    expect((await readState(paths)).pending_uploads).toEqual(queued);
+    incompleteAck = false;
 
     // Add 39 more bursts (total 40 > MAX_INGEST_BATCH_SIZE 32) and verify 2 chunked batches (32 + 8)
     let usedPct = 16;
@@ -664,80 +850,11 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
       );
     }
 
-    failIngest = false;
     const syncBuf = createBufferedIo();
     await runCli(["sync", "--no-poll-agy", "--json"], { paths, io: syncBuf.io });
     expect(receivedBatchSizes.length).toBeGreaterThanOrEqual(2);
     expect(receivedBatchSizes[0]).toBe(32);
     expect((await readState(paths)).pending_uploads).toHaveLength(0);
-
-    // 4. Canary cursor delta capture handles lexicographically earlier new transcript files + warm-cache priming
-    const zFile = path.join(codexDir, "rollout-z-old-session.jsonl");
-    await writeFile(
-      zFile,
-      JSON.stringify({
-        timestamp: "2026-12-14T10:00:00Z",
-        type: "event_msg",
-        payload: {
-          type: "token_count",
-          info: {
-            last_token_usage: { input_tokens: 50_000, cached_input_tokens: 0, output_tokens: 5_000, reasoning_output_tokens: 0 },
-          },
-          rate_limits: { plan_type: "pro", primary: { used_percent: 20.0, window_minutes: 300, resets_at: 1797999999 } },
-        },
-      }) + "\n",
-      "utf8",
-    );
-    const phases: Array<string> = [];
-    const warmCanary = await runCanaryBenchmark({
-      provider: "codex",
-      planTier: "pro_200",
-      windowType: "5h",
-      cacheState: "warm",
-      reasoningEffort: "high",
-      machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
-      signingSecret: "canary-secret",
-      paths,
-      force: true,
-      executePrompt: async (_provider, _workDir, _prompt, controls) => {
-        phases.push(controls.phase);
-        const file = path.join(codexDir, controls.phase === "warmup" ? "rollout-b-warmup.jsonl" : "rollout-a-measured.jsonl");
-        const pct = controls.phase === "warmup" ? 21.0 : 25.0;
-        const outTok = controls.phase === "warmup" ? 1_000 : 3_333;
-        await writeFile(
-          file,
-          JSON.stringify({
-            timestamp: new Date().toISOString(),
-            type: "event_msg",
-            payload: {
-              type: "token_count",
-              info: {
-                last_token_usage: { input_tokens: 12_000, cached_input_tokens: 8_000, output_tokens: outTok, reasoning_output_tokens: 0 },
-              },
-              rate_limits: { plan_type: "pro", primary: { used_percent: pct, window_minutes: 300, resets_at: 1797999999 } },
-            },
-          }) + "\n",
-          "utf8",
-        );
-      },
-    });
-    expect(phases).toEqual(["warmup", "measured"]);
-    expect(warmCanary.submission.payload.delta_pct).toBe(4);
-    expect(warmCanary.submission.payload.delta_output_tokens).toBe(3_333);
-
-    // Unsupported effort on default Antigravity runner fails fast instead of silently signing an unverified label
-    await expect(
-      runCanaryBenchmark({
-        provider: "antigravity",
-        windowType: "5h",
-        cacheState: "cold",
-        reasoningEffort: "high",
-        machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
-        signingSecret: "canary-secret",
-        paths,
-        force: true,
-      }),
-    ).rejects.toThrow(/does not expose a deterministic --effort flag/);
   });
 
   it("preserves large pending queues without truncation, retains identical-timestamp turns across sessions, and skips ephemeral npx executables in scheduler resolution", async () => {
@@ -800,6 +917,7 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     // 2. Two independent Claude sessions emitting identical timestamp & token counts must both be counted
     const multiRoot = await makeTempWorkspace();
     const multiPaths = resolveCliPaths({ homeDir: multiRoot });
+    await writeConfig(multiPaths, { ...createDefaultConfig(), plan_tiers: { claude: "claude_team" } });
     const projA = path.join(multiPaths.claudeProjectsDir, "proj-a");
     const projB = path.join(multiPaths.claudeProjectsDir, "proj-b");
     await mkdir(projA, { recursive: true });
@@ -857,23 +975,211 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     expect(multiScan.bursts[0]?.payload.delta_output_tokens).toBe(5_000);
     expect(multiScan.bursts[0]?.payload.turns).toBe(2);
 
-    // 3. Scheduler invocation skips ephemeral _npx binaries on PATH and falls back to stable npx
+    // 3. Scheduler invocation skips ephemeral _npx binaries on PATH and runs the local copy directly
     const npxCacheBinDir = path.join(root, ".npm", "_npx", "deadbeef", "node_modules", ".bin");
     const stableBinDir = path.join(root, "usr-local-bin");
     await mkdir(npxCacheBinDir, { recursive: true });
     await mkdir(stableBinDir, { recursive: true });
     const ephemeralEntry = path.join(npxCacheBinDir, "quotanerf");
-    const stableNpx = path.join(stableBinDir, "npx");
     await writeFile(ephemeralEntry, "#!/bin/sh\n", "utf8");
-    await writeFile(stableNpx, "#!/bin/sh\n", "utf8");
 
     const sep = process.platform === "win32" ? ";" : ":";
-    const resolved = resolveSchedulerInvocation({
-      entryScript: ephemeralEntry,
+    const resolved = resolveSchedulerInvocation(paths, {
+      source: ephemeralEntry,
       envPath: npxCacheBinDir + sep + stableBinDir,
-      execPath: process.execPath,
     });
-    expect(resolved.argv).toEqual([stableNpx, "--yes", "quotanerf", "sync"]);
+    const destination = path.join(paths.dataDir, process.platform === "win32" ? "quotanerf-sync.exe" : "quotanerf-sync");
+    expect(resolved.bundle).toEqual({ source: ephemeralEntry, destination });
+    expect(resolved.argv).toEqual(process.platform === "win32" ? [destination] : [destination, paths.configDir, paths.dataDir]);
     expect(resolved.envPath).not.toContain("_npx");
+    const artifact = buildSchedulerArtifacts("linux", paths, resolved);
+    await writeSchedulerFiles(paths, resolved, artifact);
+    await rm(ephemeralEntry);
+    expect(await readFile(destination, "utf8")).toBe("#!/bin/sh\n");
+    expect(artifact.files[0]?.content).not.toContain("_npx");
+  });
+});
+
+describe("Bounded chunked JSONL parser streaming", () => {
+  it("streams multi-chunk Codex, Claude, and Antigravity logs across 64KB boundaries with UTF-8, partial trailing lines, and truncation", async () => {
+    const root = await makeTempWorkspace();
+    const paths = resolveCliPaths({ homeDir: root });
+    const codexDir = path.join(paths.codexSessionsDir, "2026", "12", "15");
+    const claudeDir = path.join(paths.claudeProjectsDir, "proj-stream");
+    const agyDir = path.join(paths.antigravityBrainDir, "conv-stream", ".system_generated", "logs");
+    await mkdir(codexDir, { recursive: true });
+    await mkdir(claudeDir, { recursive: true });
+    await mkdir(agyDir, { recursive: true });
+    await mkdir(paths.antigravityHomeDir, { recursive: true });
+    await writeFile(paths.antigravitySettingsFile, JSON.stringify({ model: "gemini-4-neon" }), "utf8");
+
+    // The last incomplete token count must remain unread until the next scan.
+    const rollout = path.join(codexDir, "rollout-chunked.jsonl");
+    const filler = "a".repeat(8_000);
+    const noiseBlock = Array.from({ length: 20 }, () =>
+      JSON.stringify({ timestamp: "2026-12-15T14:00:02Z", type: "response_item", payload: { output: filler } }),
+    ).join("\n");
+    const tokenLine = JSON.stringify({
+      timestamp: "2026-12-15T14:01:00Z",
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { input_tokens: 50_000, cached_input_tokens: 30_000, output_tokens: 2_000, reasoning_output_tokens: 500 },
+        },
+        rate_limits: { plan_type: "pro", primary: { used_percent: 15.0, window_minutes: 300, resets_at: 1797361200 } },
+      },
+    });
+    const halfLinePrefix = tokenLine.slice(0, 48);
+    const halfLineSuffix = tokenLine.slice(48);
+
+    await writeFile(
+      rollout,
+      [
+        JSON.stringify({ timestamp: "2026-12-15T14:00:00Z", type: "session_meta", payload: { cli_version: "0.173.0" } }),
+        JSON.stringify({ timestamp: "2026-12-15T14:00:01Z", type: "turn_context", payload: { model: "gpt-5.3-codex", effort: "high" } }),
+        noiseBlock,
+        tokenLine,
+      ].join("\n") + "\n" + halfLinePrefix,
+      "utf8",
+    );
+
+    const codexCursors = new Map();
+    const codexFirst = await scanCodexLogs({ sessionsDir: paths.codexSessionsDir, cursors: codexCursors });
+    expect(codexFirst.turns).toHaveLength(1);
+    expect(codexFirst.turns[0]?.input_tokens).toBe(20_000);
+    expect(codexFirst.turns[0]?.output_tokens).toBe(1_500);
+    expect(codexFirst.turns[0]?.cli_version).toBe("0.173.0");
+
+    // Re-scanning before the partial trailing line completes reads 0 bytes and emits 0 turns.
+    const codexStillPartial = await scanCodexLogs({ sessionsDir: paths.codexSessionsDir, cursors: codexCursors });
+    expect(codexStillPartial.bytesRead).toBe(0);
+    expect(codexStillPartial.turns).toHaveLength(0);
+
+    // Completing the trailing line emits the second turn cleanly.
+    await appendFile(rollout, halfLineSuffix + "\n", "utf8");
+    const codexCompleted = await scanCodexLogs({ sessionsDir: paths.codexSessionsDir, cursors: codexCursors });
+    expect(codexCompleted.turns).toHaveLength(1);
+    expect(codexCompleted.turns[0]?.model).toBe("gpt-5.3-codex");
+
+    // Truncating the file resets the cursor to 0 and parses the new content.
+    await writeFile(rollout, tokenLine + "\n", "utf8");
+    const codexTruncated = await scanCodexLogs({ sessionsDir: paths.codexSessionsDir, cursors: codexCursors });
+    expect(codexTruncated.turns).toHaveLength(1);
+
+    // 2. Claude: single assistant line > 2x STREAM_CHUNK_BYTES with multibyte UTF-8 crossing chunk boundaries
+    const claudeFile = path.join(claudeDir, "session-large-line.jsonl");
+    const multibytePad = "🚀日本語".repeat(Math.ceil((STREAM_CHUNK_BYTES * 2) / 13));
+    const hugeClaudeLine = JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-12-15T14:02:00Z",
+      version: "2.1.312",
+      message: {
+        id: "msg_huge_1",
+        model: "claude-sonnet-4-6",
+        content: [{ type: "text", text: multibytePad }],
+        usage: { input_tokens: 9_000, output_tokens: 1_800, cache_read_input_tokens: 40_000, cache_creation_input_tokens: 2_000 },
+      },
+    });
+    expect(Buffer.byteLength(hugeClaudeLine, "utf8")).toBeGreaterThan(STREAM_CHUNK_BYTES * 2);
+    await writeFile(claudeFile, "\uFEFF" + hugeClaudeLine + "\r\n", "utf8");
+
+    await recordClaudeStatusLineSnapshot(
+      JSON.stringify({
+        version: "2.1.312",
+        model: { id: "claude-sonnet-4-6" },
+        rate_limits: { five_hour: { used_percentage: 10.0, resets_at: 1797361200 } },
+      }),
+      paths.claudeQuotaFile,
+      new Date("2026-12-15T14:00:00Z"),
+    );
+
+    const claudeCursors = new Map();
+    const claudeWatermarks = new Map();
+    const claudeScan1 = await scanClaudeLogs({
+      projectsDir: paths.claudeProjectsDir,
+      quotaFilePath: paths.claudeQuotaFile,
+      cursors: claudeCursors,
+      watermarks: claudeWatermarks,
+    });
+    expect(claudeScan1.turns).toHaveLength(1);
+    expect(claudeScan1.turns[0]?.output_tokens).toBe(1_800);
+    expect(claudeScan1.turns[0]?.cache_write_tokens).toBe(2_000);
+    expect(claudeScan1.quotas).toHaveLength(1);
+
+    // Incremental quota cursor reads only newly appended quota samples; ignoreCursors reads all.
+    await recordClaudeStatusLineSnapshot(
+      JSON.stringify({
+        version: "2.1.312",
+        model: { id: "claude-sonnet-4-6" },
+        rate_limits: { five_hour: { used_percentage: 16.5, resets_at: 1797361200 } },
+      }),
+      paths.claudeQuotaFile,
+      new Date("2026-12-15T14:05:00Z"),
+    );
+    const claudeScan2 = await scanClaudeLogs({
+      projectsDir: paths.claudeProjectsDir,
+      quotaFilePath: paths.claudeQuotaFile,
+      cursors: claudeCursors,
+      watermarks: claudeWatermarks,
+    });
+    expect(claudeScan2.turns).toHaveLength(0);
+    expect(claudeScan2.quotas).toHaveLength(1);
+    expect(claudeScan2.quotas[0]?.used_percent).toBe(16.5);
+
+    const claudeFull = await scanClaudeLogs({
+      projectsDir: paths.claudeProjectsDir,
+      quotaFilePath: paths.claudeQuotaFile,
+      cursors: claudeCursors,
+      watermarks: claudeWatermarks,
+      ignoreCursors: true,
+    });
+    expect(claudeFull.quotas).toHaveLength(2);
+
+    // 3. Antigravity: multi-chunk transcript with fallback settings model + fast absent-PATH poll
+    const agyFile = path.join(agyDir, "transcript_full.jsonl");
+    const agyNoise = Array.from({ length: 15 }, () =>
+      JSON.stringify({ source: "USER", type: "TOOL_OUTPUT", content: filler }),
+    ).join("\n");
+    const agyStep = JSON.stringify({
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-15T14:03:00Z",
+      input_tokens: 12_000,
+      cache_read_tokens: 60_000,
+      output_tokens: 3_000,
+      thinking_tokens: 1_000,
+      content: multibytePad,
+    });
+    await writeFile(agyFile, `${agyNoise}\n${agyStep}\n`, "utf8");
+
+    const agyCursors = new Map();
+    const agyScan = await scanAntigravityLogs({
+      brainDir: paths.antigravityBrainDir,
+      settingsFilePath: paths.antigravitySettingsFile,
+      quotaFilePath: paths.antigravityQuotaFile,
+      cursors: agyCursors,
+    });
+    expect(agyScan.turns).toHaveLength(1);
+    expect(agyScan.turns[0]?.model).toBe("gemini-4-neon");
+    expect(agyScan.turns[0]?.output_tokens).toBe(2_000);
+    expect(agyScan.turns[0]?.reasoning_tokens).toBe(1_000);
+
+    // Privacy guardrail still blocks credential paths in scanAppendedLines.
+    const credPath = path.join(root, ".credentials.json");
+    await writeFile(credPath, "{}\n", "utf8");
+    await expect(
+      scanAppendedLines({ filePath: credPath, previousOffset: 0, onLine: () => undefined }),
+    ).rejects.toThrow(/Privacy violation/);
+
+    // An absent provider CLI should leave the quota log alone.
+    const prevPath = process.env["PATH"];
+    process.env["PATH"] = "";
+    try {
+      expect(await pollAgyUsageCli(paths.antigravityQuotaFile)).toEqual([]);
+    } finally {
+      if (prevPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = prevPath;
+    }
   });
 });

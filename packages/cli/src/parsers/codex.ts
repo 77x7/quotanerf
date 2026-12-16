@@ -5,13 +5,26 @@ import {
   normalizeCliVersion,
   normalizeModelId,
   normalizeReasoningEffort,
-  readAppendedBytes,
+  scanAppendedLines,
+  STREAM_CHUNK_BYTES,
   unixSecondsToIsoUtc,
   walkMatchingFiles,
   type ProviderScanResult,
   type QuotaSnapshotEvent,
   type TokenTurnEvent,
 } from "./types.ts";
+
+const BUF_TOKEN_COUNT = Buffer.from("token_count");
+const BUF_TURN_CONTEXT = Buffer.from("turn_context");
+const BUF_SESSION_META = Buffer.from("session_meta");
+
+function isRelevantCodexLineBytes(lineBytes: Buffer): boolean {
+  return (
+    lineBytes.includes(BUF_TOKEN_COUNT) ||
+    lineBytes.includes(BUF_TURN_CONTEXT) ||
+    lineBytes.includes(BUF_SESSION_META)
+  );
+}
 
 const CodexTokenUsage = Schema.Struct({
   input_tokens: Schema.optionalKey(Schema.Finite),
@@ -71,13 +84,17 @@ const CodexLineJson = Schema.fromJsonString(CodexLine);
 
 function mapCodexPlanType(raw: string | null | undefined): PlanTier | undefined {
   if (raw === null || raw === undefined) return undefined;
-  const lower = raw.trim().toLowerCase();
-  if (lower.includes("pro")) return "pro_200";
-  if (lower.includes("team") || lower.includes("business") || lower.includes("enterprise")) {
-    return "team";
+  switch (raw.trim().toLowerCase()) {
+    case "pro_lite":
+    case "pro-lite":
+    case "pro lite":
+    case "prolite": return "pro_100";
+    case "pro": return "pro_200";
+    case "team":
+    case "business": return "team";
+    case "plus": return "plus_20";
+    default: return undefined;
   }
-  if (lower.includes("plus")) return "plus_20";
-  return undefined;
 }
 
 /**
@@ -92,8 +109,11 @@ function classifyWindowMinutes(windowMinutes: number): WindowType | null {
 
 interface MutableCodexFileState {
   cliVersion: string;
+  normalizedCliVersion: string;
   model: string;
+  normalizedModel: string;
   effort: string;
+  normalizedEffort: ReturnType<typeof normalizeReasoningEffort>;
   lastTotalInput: number;
   lastTotalCached: number;
   lastTotalOutput: number;
@@ -191,9 +211,9 @@ function extractTurnFromInfo(
     provider: "codex",
     timestamp_ms: timestampMs,
     timestamp_iso: timestampIso,
-    model: normalizeModelId(eventModel ?? fileState.model, "gpt-5.3-codex"),
-    reasoning_effort: normalizeReasoningEffort(fileState.effort),
-    cli_version: normalizeCliVersion(fileState.cliVersion),
+    model: eventModel == null ? fileState.normalizedModel : normalizeModelId(eventModel),
+    reasoning_effort: fileState.normalizedEffort,
+    cli_version: fileState.normalizedCliVersion,
     input_tokens: uncachedInput,
     cached_tokens: cached,
     cache_write_tokens: 0,
@@ -224,8 +244,8 @@ function appendRateSnapshots(
       used_percent: Math.min(100, Math.max(0, Number(win.used_percent.toFixed(4)))),
       resets_at_iso: unixSecondsToIsoUtc(win.resets_at),
       detected_plan_tier: tier,
-      model: normalizeModelId(fileState.model, "gpt-5.3-codex"),
-      cli_version: normalizeCliVersion(fileState.cliVersion),
+      model: fileState.normalizedModel,
+      cli_version: fileState.normalizedCliVersion,
     });
   }
   return tier;
@@ -243,9 +263,15 @@ function applyCodexTurnContext(
 ): void {
   const settings = payload.collaboration_mode?.settings;
   const nextModel = payload.model ?? payload.model_name ?? settings?.model ?? undefined;
-  if (nextModel !== undefined) fileState.model = nextModel;
+  if (nextModel !== undefined) {
+    fileState.model = nextModel;
+    fileState.normalizedModel = normalizeModelId(nextModel);
+  }
   const nextEffort = payload.effort ?? settings?.reasoning_effort ?? undefined;
-  if (nextEffort !== undefined) fileState.effort = nextEffort;
+  if (nextEffort !== undefined) {
+    fileState.effort = nextEffort;
+    fileState.normalizedEffort = normalizeReasoningEffort(nextEffort);
+  }
 }
 
 function processCodexLine(
@@ -254,15 +280,6 @@ function processCodexLine(
   turns: Array<TokenTurnEvent>,
   quotas: Array<QuotaSnapshotEvent>,
 ): PlanTier | undefined {
-  // Fast substring pre-filter skips large prompt/tool-result JSONL lines before parsing.
-  if (
-    !line.includes("token_count") &&
-    !line.includes("turn_context") &&
-    !line.includes("session_meta")
-  ) {
-    return undefined;
-  }
-
   const decoded = Schema.decodeUnknownOption(CodexLineJson)(line);
   if (Option.isNone(decoded)) return undefined;
 
@@ -273,6 +290,7 @@ function processCodexLine(
   if (record.type === "session_meta") {
     if (fileState.cliVersion === "unknown" && payload.cli_version !== undefined) {
       fileState.cliVersion = payload.cli_version;
+      fileState.normalizedCliVersion = normalizeCliVersion(payload.cli_version);
     }
     return undefined;
   }
@@ -301,10 +319,16 @@ function processCodexLine(
 }
 
 function initialCodexFileState(prev: FileCursor | undefined): MutableCodexFileState {
+  const cliVersion = prev?.cli_version ?? "unknown";
+  const model = prev?.model ?? "unknown";
+  const effort = prev?.reasoning_effort ?? "unknown";
   return {
-    cliVersion: prev?.cli_version ?? "unknown",
-    model: prev?.model ?? "gpt-5.3-codex",
-    effort: prev?.reasoning_effort ?? "unknown",
+    cliVersion,
+    normalizedCliVersion: normalizeCliVersion(cliVersion),
+    model,
+    normalizedModel: normalizeModelId(model),
+    effort,
+    normalizedEffort: normalizeReasoningEffort(effort),
     lastTotalInput: prev?.last_total_input ?? 0,
     lastTotalCached: prev?.last_total_cached ?? 0,
     lastTotalOutput: prev?.last_total_output ?? 0,
@@ -322,20 +346,23 @@ export async function scanCodexLogs(options: CodexScanOptions): Promise<Provider
   const quotas: Array<QuotaSnapshotEvent> = [];
   let detectedPlanTier: PlanTier | undefined;
   let totalBytes = 0;
+  const chunkBuffer = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
 
   for (const filePath of files) {
     const prev = options.ignoreCursors === true ? undefined : options.cursors.get(filePath);
-    const { text, bytesRead, nextOffset, fileSize } = await readAppendedBytes(filePath, prev?.offset ?? 0);
+    const fileState = initialCodexFileState(prev);
+    const { bytesRead, nextOffset, fileSize } = await scanAppendedLines({
+      filePath,
+      previousOffset: prev?.offset ?? 0,
+      chunkBuffer,
+      shouldDecodeLine: isRelevantCodexLineBytes,
+      onLine: (line) => {
+        const foundTier = processCodexLine(line, fileState, turns, quotas);
+        if (foundTier !== undefined) detectedPlanTier = foundTier;
+      },
+    });
     if (bytesRead === 0) continue;
     totalBytes += bytesRead;
-    const fileState = initialCodexFileState(prev);
-
-    for (const rawLine of text.split("\n")) {
-      const line = rawLine.trim();
-      if (line.length === 0) continue;
-      const foundTier = processCodexLine(line, fileState, turns, quotas);
-      if (foundTier !== undefined) detectedPlanTier = foundTier;
-    }
 
     if (options.ignoreCursors !== true) {
       options.cursors.set(filePath, {

@@ -1,13 +1,14 @@
 import { Effect, Option, Schema } from "effect";
 import {
   defaultPlanTierForProvider,
-  GitHubDevicePollRequest,
+  isPlanTierForProvider,
   PlanTier,
   Provider,
   TimeRange,
   WindowType,
   type TelemetryValidationError,
 } from "@quotanerf/shared";
+import { providerHealth } from "./services/maintenance.ts";
 import { InMemoryRateLimiter } from "./adapters/memory.ts";
 import {
   buildMethodologyDocument,
@@ -15,23 +16,21 @@ import {
   getHeatmap,
   getTimeseries,
 } from "./services/aggregator.ts";
-import { ingestCanarySubmission, ingestCommunityBatch } from "./services/ingestion.ts";
+import { ingestCommunityBatch } from "./services/ingestion.ts";
 import {
   AlertWebhook,
-  ApiSecrets,
   BurstStore,
   CacheStore,
-  GitHubAuth,
   SnapshotStore,
   type AuthError,
   type StorageError,
 } from "./services/storage.ts";
 
-const PollReqJson = Schema.fromJsonString(GitHubDevicePollRequest);
 
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-expose-headers": "Retry-After",
   "access-control-allow-headers": "content-type, authorization",
 } as const;
 
@@ -50,17 +49,18 @@ function errorResponse(status: number, code: string, message: string): Response 
   return jsonResponse({ error: code, message }, status);
 }
 
-function extractBearerToken(request: Request): string | null {
-  const auth = request.headers.get("authorization");
-  if (auth === null) return null;
-  const match = auth.match(/^Bearer\s+(.+)$/i);
-  return match?.[1]?.trim() ?? null;
+function storageErrorResponse(): Response {
+  return errorResponse(500, "storage_error", "QuotaNerf couldn’t access stored reports. Please retry shortly.");
+}
+
+function rateLimited(limiter: InMemoryRateLimiter): Response {
+  const response = errorResponse(429, "rate_limited", "Too many requests. Wait before retrying.");
+  response.headers.set("retry-after", String(Math.ceil(limiter.windowMs / 1000)));
+  return response;
 }
 
 function readEphemeralRateKey(request: Request): string {
   // Used strictly inside in-memory isolate rate limiting; never persisted or logged.
-  const token = extractBearerToken(request);
-  if (token !== null) return `tok:${token.slice(0, 12)}`;
   const cfIp = request.headers.get("cf-connecting-ip") ?? request.headers.get("x-forwarded-for") ?? "local";
   return `net:${cfIp.split(",")[0]?.trim() ?? "local"}`;
 }
@@ -81,7 +81,7 @@ function parseSliceParams(url: URL): {
     rawTier !== null
       ? Schema.decodeUnknownOption(PlanTier)(rawTier)
       : Option.some(defaultPlanTierForProvider(p.value));
-  if (Option.isNone(t)) return null;
+  if (Option.isNone(t) || !isPlanTierForProvider(p.value, t.value)) return null;
 
   return { provider: p.value, planTier: t.value, windowType: w.value, range: r.value };
 }
@@ -90,35 +90,23 @@ export type ApiServices =
   | BurstStore
   | CacheStore
   | SnapshotStore
-  | GitHubAuth
-  | AlertWebhook
-  | ApiSecrets;
+  | AlertWebhook;
 
 const defaultWriteLimiter = new InMemoryRateLimiter(30, 60_000);
-const defaultAuthLimiter = new InMemoryRateLimiter(20, 60_000);
-
-function catchGitHubAuthError(
-  effect: Effect.Effect<Response, AuthError, ApiServices>,
-): Effect.Effect<Response, never, ApiServices> {
-  return effect.pipe(
-    Effect.catch((err) =>
-      Effect.succeed(errorResponse(err.code === "not_configured" ? 503 : 502, err.code, err.message)),
-    ),
-  );
-}
+const defaultAuthLimiter = new InMemoryRateLimiter(5, 3600_000);
 
 function catchIngestErrors(
   effect: Effect.Effect<Response, AuthError | TelemetryValidationError | StorageError, ApiServices>,
 ): Effect.Effect<Response, never, ApiServices> {
   return effect.pipe(
     Effect.catchTag("QuotaNerf.AuthError", (err) =>
-      Effect.succeed(errorResponse(err.code === "unauthorized" ? 401 : 403, err.code, err.message)),
+      Effect.succeed(errorResponse(err.code === "unauthorized" ? 401 : err.code === "rate_limited" ? 429 : 403, err.code, err.message)),
     ),
     Effect.catchTag("TelemetryValidationError", (err) =>
       Effect.succeed(errorResponse(400, "allowlist_rejected", err.message)),
     ),
-    Effect.catchTag("QuotaNerf.StorageError", (err) =>
-      Effect.succeed(errorResponse(500, "storage_error", err.message)),
+    Effect.catchTag("QuotaNerf.StorageError", () =>
+      Effect.succeed(storageErrorResponse()),
     ),
   );
 }
@@ -132,9 +120,15 @@ function dispatchGetRoute(url: URL): Effect.Effect<Response, StorageError, ApiSe
     );
   }
 
+  if (pathname === "/api/v1/report-health") {
+    return providerHealth(Date.now()).pipe(
+      Effect.map(providers => jsonResponse({ window_hours: 24, providers }, 200, "public, max-age=300")),
+    );
+  }
+
   if (pathname === "/api/v1/methodology") {
-    return Effect.succeed(
-      jsonResponse(buildMethodologyDocument(), 200, "public, max-age=3600"),
+    return buildMethodologyDocument().pipe(
+      Effect.map(document => jsonResponse(document, 200, "public, max-age=3600")),
     );
   }
 
@@ -210,7 +204,7 @@ function dispatchGetRoute(url: URL): Effect.Effect<Response, StorageError, ApiSe
 
 function handleGetRoutes(url: URL): Effect.Effect<Response, never, ApiServices> {
   return dispatchGetRoute(url).pipe(
-    Effect.catch((err) => Effect.succeed(errorResponse(500, "storage_error", err.message))),
+    Effect.catch(() => Effect.succeed(storageErrorResponse())),
   );
 }
 
@@ -223,58 +217,14 @@ function handlePostRoutes(
   const pathname = url.pathname;
   const rateKey = readEphemeralRateKey(request);
 
-  if (pathname === "/api/v1/auth/github/device") {
-    if (!authLimiter.allow(rateKey)) {
-      return Effect.succeed(errorResponse(429, "rate_limited", "Too many authentication requests."));
-    }
-    return catchGitHubAuthError(
-      Effect.gen(function* () {
-        const auth = yield* GitHubAuth;
-        const res = yield* auth.startDeviceFlow();
-        return jsonResponse(res, 200);
-      }),
-    );
-  }
-
-  if (pathname === "/api/v1/auth/github/poll") {
-    if (!authLimiter.allow(rateKey)) {
-      return Effect.succeed(errorResponse(429, "rate_limited", "Too many poll requests."));
-    }
-    return catchGitHubAuthError(
-      Effect.gen(function* () {
-        const bodyText = yield* Effect.promise(() => request.text());
-        const decoded = Schema.decodeUnknownOption(PollReqJson)(bodyText);
-        if (Option.isNone(decoded)) {
-          return errorResponse(400, "invalid_body", "Expected JSON with device_code.");
-        }
-        const auth = yield* GitHubAuth;
-        const res = yield* auth.pollDeviceFlow(decoded.value.device_code);
-        return jsonResponse(res, 200);
-      }),
-    );
-  }
-
   if (pathname === "/api/v1/ingest") {
     if (!writeLimiter.allow(rateKey)) {
-      return Effect.succeed(errorResponse(429, "rate_limited", "Rate limit exceeded."));
+      return Effect.succeed(rateLimited(writeLimiter));
     }
     return catchIngestErrors(
       Effect.gen(function* () {
         const bodyText = yield* Effect.promise(() => request.text());
-        const res = yield* ingestCommunityBatch(extractBearerToken(request), bodyText);
-        return jsonResponse(res, 200);
-      }),
-    );
-  }
-
-  if (pathname === "/api/v1/canary/ingest") {
-    if (!writeLimiter.allow(rateKey)) {
-      return Effect.succeed(errorResponse(429, "rate_limited", "Rate limit exceeded."));
-    }
-    return catchIngestErrors(
-      Effect.gen(function* () {
-        const bodyText = yield* Effect.promise(() => request.text());
-        const res = yield* ingestCanarySubmission(bodyText);
+        const res = yield* ingestCommunityBatch(request.headers.get("authorization"), bodyText, () => authLimiter.allow(rateKey));
         return jsonResponse(res, 200);
       }),
     );

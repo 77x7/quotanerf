@@ -1,7 +1,7 @@
 import {
-  defaultPlanTierForProvider,
+  MIN_REPORT_DELTA,
+  isPlanTierForProvider,
   floorToUtcHourIso,
-  REFERENCE_WORKLOADS,
   type PlanTier,
   type Provider,
   type ReasoningEffort,
@@ -53,8 +53,6 @@ interface WindowTurnAccumulation {
   readonly meta: DominantMetadata;
 }
 
-const DEFAULT_MIN_DELTA_5H = 5.0;
-const DEFAULT_MIN_DELTA_7D = 2.0;
 const MAX_PENDING_TURN_AGE_MS = 48 * 60 * 60 * 1000;
 
 export function sumTurns(turns: ReadonlyArray<TokenTurnEvent>): AggregatedTurnTotals {
@@ -96,7 +94,6 @@ function accumulateWindowTurns(
   let reasoningTokens = 0;
   let turnCount = 0;
   let bestWeight = -1;
-  let model = fallbackModel;
   let reasoningEffort: ReasoningEffort = "unknown";
   let cliVersion = fallbackCliVersion;
   const modelWeights = new Map<string, number>();
@@ -116,7 +113,6 @@ function accumulateWindowTurns(
     modelWeights.set(t.model, nextW);
     if (nextW > bestWeight) {
       bestWeight = nextW;
-      model = t.model;
       reasoningEffort = t.reasoning_effort;
       cliVersion = t.cli_version;
     }
@@ -126,7 +122,12 @@ function accumulateWindowTurns(
   return {
     nextIndex: idx,
     totals: { inputTokens, cachedTokens, cacheWriteTokens, outputTokens, reasoningTokens, turnCount },
-    meta: { model, reasoningEffort, cliVersion },
+    // A single quota delta cannot be attributed to individual models.
+    meta: {
+      model: modelWeights.size > 1 ? "mixed" : modelWeights.keys().next().value ?? fallbackModel,
+      reasoningEffort,
+      cliVersion,
+    },
   };
 }
 
@@ -171,6 +172,25 @@ interface WindowBuildResult {
   readonly anchor: QuotaSnapshotEvent | null;
 }
 
+export function intervalPlan(
+  provider: Provider,
+  override: PlanTier | undefined,
+  start: QuotaSnapshotEvent,
+  end: QuotaSnapshotEvent,
+): PlanTier | undefined {
+  if (!override && start.detected_plan_tier !== end.detected_plan_tier) return undefined;
+  const tier = override ?? end.detected_plan_tier;
+  return tier && isPlanTierForProvider(provider, tier) ? tier : undefined;
+}
+
+function sameReset(a: QuotaSnapshotEvent, b: QuotaSnapshotEvent) {
+  if (a.resets_at_iso === b.resets_at_iso) return true;
+  if (b.provider !== "codex") return false;
+  const start = Date.parse(a.resets_at_iso);
+  const end = Date.parse(b.resets_at_iso);
+  return Math.min(start, end) > b.timestamp_ms && Math.abs(start - end) <= 1000;
+}
+
 function buildBurstsForWindow(
   options: BurstBuildOptions,
   windowType: WindowType,
@@ -185,9 +205,8 @@ function buildBurstsForWindow(
 
   const minDelta =
     windowType === "5h"
-      ? (options.minDelta5h ?? DEFAULT_MIN_DELTA_5H)
-      : (options.minDelta7d ?? DEFAULT_MIN_DELTA_7D);
-  const fallbackModel = REFERENCE_WORKLOADS[options.provider].referenceModel;
+      ? (options.minDelta5h ?? MIN_REPORT_DELTA["5h"])
+      : (options.minDelta7d ?? MIN_REPORT_DELTA["7d"]);
   const emitted: Array<BuiltBurstEntry> = [];
   let anchor = first;
   let turnIdx = 0;
@@ -196,9 +215,11 @@ function buildBurstsForWindow(
     const current = snapshots[i];
     if (current === undefined) continue;
 
+    const planTier = intervalPlan(options.provider, options.planTier, anchor, current);
     // Reset crossing, rolling decay (E_i > 0), or saturation (>=100%) breaks the anchor.
     if (
-      current.resets_at_iso !== anchor.resets_at_iso ||
+      !planTier ||
+      !sameReset(anchor, current) ||
       current.used_percent < anchor.used_percent ||
       current.used_percent >= 100
     ) {
@@ -214,16 +235,10 @@ function buildBurstsForWindow(
       turnIdx,
       anchor.timestamp_ms,
       current.timestamp_ms,
-      current.model ?? anchor.model ?? fallbackModel,
+      current.model ?? anchor.model ?? "unknown",
       current.cli_version ?? anchor.cli_version ?? "unknown",
     );
     turnIdx = acc.nextIndex;
-
-    const planTier =
-      options.planTier ??
-      current.detected_plan_tier ??
-      anchor.detected_plan_tier ??
-      defaultPlanTierForProvider(options.provider);
 
     const burstKey = `${options.provider}:${windowType}:${anchor.timestamp_iso}:${current.timestamp_iso}`;
     if (!seenKeys.has(burstKey)) {

@@ -1,11 +1,10 @@
 import { Context, Effect, Schema } from "effect";
 import type {
   ExistingBurstInterval,
-  GitHubDevicePollResponse,
-  GitHubDeviceStartResponse,
   NerfAlert,
   PlanTier,
   Provider,
+  ProviderActivity,
   SnapshotMetadata,
   StoredBurst,
   TimeseriesPoint,
@@ -23,17 +22,10 @@ export class StorageError extends Schema.TaggedError<StorageError>()(
 export class AuthError extends Schema.TaggedError<AuthError>()(
   "QuotaNerf.AuthError",
   {
-    code: Schema.Literals(["unauthorized", "forbidden", "upstream_failed", "not_configured"]),
+    code: Schema.Literals(["unauthorized", "forbidden", "rate_limited"]),
     message: Schema.String,
   },
 ) {}
-
-export interface ContributorRecord {
-  readonly contributor_hash: string;
-  readonly token_hash: string;
-  readonly account_age_days: number;
-  readonly created_at: string;
-}
 
 export interface BurstQuerySlice {
   readonly provider?: Provider | undefined;
@@ -51,11 +43,20 @@ export interface HourlyAggregateRow extends TimeseriesPoint {
   readonly updated_at: string;
 }
 
+export interface DailyReportCount {
+  readonly day: string;
+  readonly provider: Provider;
+  readonly model: string;
+  readonly reports: number;
+  readonly rejected: number;
+}
+
 export interface BurstStoreInterface {
-  readonly upsertContributor: (record: ContributorRecord) => Effect.Effect<void, StorageError>;
-  readonly findContributorByTokenHash: (
-    tokenHash: string,
-  ) => Effect.Effect<ContributorRecord | null, StorageError>;
+  readonly priceRevisions: () => Effect.Effect<readonly { readonly day: string; readonly rates: string }[], StorageError>;
+  readonly addPriceRevision: (day: string, rates: string) => Effect.Effect<void, StorageError>;
+  readonly providerActivity: (since: string, until: string) => Effect.Effect<readonly (typeof ProviderActivity.Type)[], StorageError>;
+  readonly dailyReportCounts: (since: string, until: string) => Effect.Effect<readonly DailyReportCount[], StorageError>;
+  readonly hasReporter: (hash: string) => Effect.Effect<boolean, StorageError>;
   readonly hasAcceptedVoteInHour: (params: {
     readonly contributorHash: string;
     readonly provider: Provider;
@@ -71,15 +72,19 @@ export interface BurstStoreInterface {
   }) => Effect.Effect<ReadonlyArray<ExistingBurstInterval>, StorageError>;
   readonly insertBurst: (
     burst: StoredBurst,
-    options?: { readonly canaryNonce?: string },
-  ) => Effect.Effect<"inserted" | "hourly_vote_conflict" | "canary_nonce_conflict", StorageError>;
+  ) => Effect.Effect<
+    | { readonly kind: "inserted" | "hourly_vote_conflict" }
+    | { readonly kind: "replayed"; readonly previousStatus: StoredBurst["status"] },
+    StorageError
+  >;
   readonly queryBursts: (slice: BurstQuerySlice) => Effect.Effect<ReadonlyArray<StoredBurst>, StorageError>;
-  readonly upsertHourlyAggregate: (row: HourlyAggregateRow) => Effect.Effect<void, StorageError>;
+  readonly upsertHourlyAggregates: (rows: readonly HourlyAggregateRow[], pricingVersion: string) => Effect.Effect<void, StorageError>;
   readonly queryHourlyAggregates: (params: {
     readonly provider: Provider;
     readonly planTier: PlanTier;
     readonly windowType: WindowType;
     readonly sinceBucketUtc: string;
+    readonly pricingVersion: string;
   }) => Effect.Effect<ReadonlyArray<HourlyAggregateRow>, StorageError>;
   readonly upsertAlert: (alert: NerfAlert, webhookDispatchedAt: string | null) => Effect.Effect<boolean, StorageError>;
   readonly listAlerts: (limit: number) => Effect.Effect<ReadonlyArray<NerfAlert>, StorageError>;
@@ -114,29 +119,10 @@ export class SnapshotStore extends Context.Service<SnapshotStore, SnapshotStoreI
   "@quotanerf/SnapshotStore",
 ) {}
 
-export interface GitHubAuthInterface {
-  readonly startDeviceFlow: () => Effect.Effect<GitHubDeviceStartResponse, AuthError>;
-  readonly pollDeviceFlow: (deviceCode: string) => Effect.Effect<GitHubDevicePollResponse, AuthError>;
-}
-
-export class GitHubAuth extends Context.Service<GitHubAuth, GitHubAuthInterface>()(
-  "@quotanerf/GitHubAuth",
-) {}
-
 export interface AlertWebhookInterface {
   readonly notify: (alert: NerfAlert) => Effect.Effect<boolean, never>;
 }
 
 export class AlertWebhook extends Context.Service<AlertWebhook, AlertWebhookInterface>()(
   "@quotanerf/AlertWebhook",
-) {}
-
-export interface ApiSecretsConfig {
-  readonly githubTokenSalt: string;
-  readonly canarySigningSecret: string;
-  readonly minGitHubAccountAgeDays: number;
-}
-
-export class ApiSecrets extends Context.Service<ApiSecrets, ApiSecretsConfig>()(
-  "@quotanerf/ApiSecrets",
 ) {}

@@ -6,12 +6,14 @@ export type Provider = typeof Provider.Type;
 
 export const PLAN_TIERS = [
   "plus_20",
+  "pro_100",
   "pro_200",
   "team",
   "claude_pro_20",
   "claude_max_100",
   "claude_max_200",
   "claude_ultra",
+  "claude_team",
   "google_ai_pro_20",
   "google_ai_ultra_250",
 ] as const;
@@ -22,16 +24,18 @@ export interface PlanTierMeta {
   readonly tier: PlanTier;
   readonly provider: Provider;
   readonly label: string;
-  readonly monthlyUsd: number;
+  readonly monthlyUsd: number | null;
 }
 
 export const PLAN_TIER_CATALOG: ReadonlyArray<PlanTierMeta> = [
   { tier: "plus_20", provider: "codex", label: "Codex Plus ($20)", monthlyUsd: 20 },
+  { tier: "pro_100", provider: "codex", label: "Codex Pro ($100)", monthlyUsd: 100 },
   { tier: "pro_200", provider: "codex", label: "Codex Pro ($200)", monthlyUsd: 200 },
   { tier: "team", provider: "codex", label: "Codex Team", monthlyUsd: 30 },
   { tier: "claude_pro_20", provider: "claude", label: "Claude Pro ($20)", monthlyUsd: 20 },
   { tier: "claude_max_100", provider: "claude", label: "Claude Max 5x ($100)", monthlyUsd: 100 },
   { tier: "claude_max_200", provider: "claude", label: "Claude Max 20x ($200)", monthlyUsd: 200 },
+  { tier: "claude_team", provider: "claude", label: "Claude Team", monthlyUsd: null },
   { tier: "claude_ultra", provider: "claude", label: "Claude Ultra", monthlyUsd: 200 },
   { tier: "google_ai_pro_20", provider: "antigravity", label: "Google AI Pro ($20)", monthlyUsd: 20 },
   { tier: "google_ai_ultra_250", provider: "antigravity", label: "Google AI Ultra ($250)", monthlyUsd: 250 },
@@ -66,7 +70,6 @@ export const ALERT_SEVERITIES = [
   "normal",
   "watching",
   "community_quorum",
-  "canary_confirmed",
 ] as const;
 export const AlertSeverity = Schema.Literals(ALERT_SEVERITIES);
 export type AlertSeverity = typeof AlertSeverity.Type;
@@ -139,16 +142,6 @@ export const TelemetryBatchRequest = Schema.Struct({
 });
 export interface TelemetryBatchRequest extends Schema.Schema.Type<typeof TelemetryBatchRequest> {}
 
-export const CanarySubmission = Schema.Struct({
-  payload: TelemetryPayload,
-  prompt_id: Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9_-]{2,63}$/)),
-  cache_state: CacheState,
-  signed_at: IsoUtcTimestamp,
-  nonce: Schema.String.check(Schema.isPattern(/^[a-f0-9-]{16,64}$/)),
-  signature: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
-});
-export interface CanarySubmission extends Schema.Schema.Type<typeof CanarySubmission> {}
-
 export const TIME_RANGES = ["7d", "30d", "90d"] as const;
 export const TimeRange = Schema.Literals(TIME_RANGES);
 export type TimeRange = typeof TimeRange.Type;
@@ -157,7 +150,6 @@ export const StoredBurst = Schema.Struct({
   ...TelemetryPayload.fields,
   id: Schema.NonEmptyString,
   contributor_hash: Schema.NonEmptyString,
-  is_canary: Schema.Boolean,
   status: BurstStatus,
   received_at: IsoUtcTimestamp,
   delta_cache_write_tokens: NonNegTokenCount,
@@ -182,8 +174,6 @@ export interface BetaWeights extends Schema.Schema.Type<typeof BetaWeights> {}
 
 export const TimeseriesPoint = Schema.Struct({
   bucket_utc: IsoUtcTimestamp,
-  canary_usd: Schema.NullOr(Schema.Finite),
-  canary_runs: Schema.Int,
   community_q20_usd: Schema.NullOr(Schema.Finite),
   community_q25_usd: Schema.NullOr(Schema.Finite),
   community_q30_usd: Schema.NullOr(Schema.Finite),
@@ -209,9 +199,6 @@ export const NerfAlert = Schema.Struct({
   baseline_7d_usd: Schema.Finite,
   current_6h_usd: Schema.Finite,
   change_pct: Schema.Finite,
-  canary_baseline_usd: Schema.NullOr(Schema.Finite),
-  canary_current_usd: Schema.NullOr(Schema.Finite),
-  canary_change_pct: Schema.NullOr(Schema.Finite),
   shifted_contributors: Schema.Int,
   total_contributors: Schema.Int,
   matched_delta_pct: Schema.NullOr(Schema.Finite),
@@ -223,7 +210,7 @@ export const ProviderTierSummary = Schema.Struct({
   provider: Provider,
   plan_tier: PlanTier,
   window_type: WindowType,
-  latest_canary_usd: Schema.NullOr(Schema.Finite),
+  delta_vs_yesterday_pct: Schema.NullOr(Schema.Finite),
   latest_community_q25_usd: Schema.NullOr(Schema.Finite),
   latest_community_q50_usd: Schema.NullOr(Schema.Finite),
   ci95_low_usd: Schema.NullOr(Schema.Finite),
@@ -234,7 +221,6 @@ export const ProviderTierSummary = Schema.Struct({
   delta_vs_7d_pct: Schema.NullOr(Schema.Finite),
   matched_delta_pct: Schema.NullOr(Schema.Finite),
   unique_contributors_7d: Schema.Int,
-  canary_runs_7d: Schema.Int,
   accepted_bursts_7d: Schema.Int,
   web_bleed_diagnostics_7d: Schema.Int,
   alert_severity: AlertSeverity,
@@ -244,11 +230,22 @@ export const ProviderTierSummary = Schema.Struct({
 });
 export interface ProviderTierSummary extends Schema.Schema.Type<typeof ProviderTierSummary> {}
 
-export const DashboardSummaryResponse = Schema.Struct({
+export const DashboardEstimates = Schema.Struct({
   generated_at: IsoUtcTimestamp,
   pricing_version: Schema.NonEmptyString,
   summaries: Schema.Array(ProviderTierSummary),
   active_alerts: Schema.Array(NerfAlert),
+});
+export const ProviderActivity = Schema.Struct({
+  provider: Provider,
+  received: Schema.Int,
+  quota_only: Schema.Int,
+  accepted: Schema.Int,
+  latest: Schema.String,
+});
+export const DashboardSummaryResponse = Schema.Struct({
+  ...DashboardEstimates.fields,
+  activity_24h: Schema.Array(ProviderActivity),
 });
 export interface DashboardSummaryResponse extends Schema.Schema.Type<typeof DashboardSummaryResponse> {}
 
@@ -304,32 +301,10 @@ export const SnapshotMetadata = Schema.Struct({
   json_key: Schema.NonEmptyString,
   csv_key: Schema.NonEmptyString,
   burst_count: Schema.Int,
-  canary_count: Schema.Int,
   created_at: IsoUtcTimestamp,
 });
 export interface SnapshotMetadata extends Schema.Schema.Type<typeof SnapshotMetadata> {}
 
-export const GitHubDeviceStartResponse = Schema.Struct({
-  device_code: Schema.NonEmptyString,
-  user_code: Schema.NonEmptyString,
-  verification_uri: Schema.NonEmptyString,
-  expires_in: Schema.Int,
-  interval: Schema.Int,
-});
-export interface GitHubDeviceStartResponse extends Schema.Schema.Type<typeof GitHubDeviceStartResponse> {}
-
-export const GitHubDevicePollRequest = Schema.Struct({
-  device_code: Schema.NonEmptyString,
-});
-export interface GitHubDevicePollRequest extends Schema.Schema.Type<typeof GitHubDevicePollRequest> {}
-
-export const GitHubDevicePollResponse = Schema.Struct({
-  status: Schema.Literals(["pending", "slow_down", "authorized", "expired", "denied"]),
-  contributor_token: Schema.optionalKey(Schema.NonEmptyString),
-  account_age_days: Schema.optionalKey(Schema.Int),
-  message: Schema.optionalKey(Schema.String),
-});
-export interface GitHubDevicePollResponse extends Schema.Schema.Type<typeof GitHubDevicePollResponse> {}
 
 export const IngestBurstOutcome = Schema.Struct({
   index: Schema.Int,
@@ -377,6 +352,7 @@ export const MethodologyWorkload = Schema.Struct({
 export const MethodologyResponse = Schema.Struct({
   pricing_version: Schema.String,
   pricing_table: Schema.Array(MethodologyPricingRow),
+  last_verified_prices: Schema.optionalKey(Schema.Array(MethodologyPricingRow)),
   reference_workloads: Schema.Record(Provider, MethodologyWorkload),
   estimator: Schema.Struct({
     model: Schema.String,
@@ -388,7 +364,6 @@ export const MethodologyResponse = Schema.Struct({
   }),
   quorum: Schema.Struct({
     community_min_contributors: Schema.Int,
-    canary_min_runs: Schema.Int,
     shift_threshold_pct: Schema.Finite,
   }),
 });
@@ -396,7 +371,6 @@ export interface MethodologyResponse extends Schema.Schema.Type<typeof Methodolo
 
 const StrictTelemetryJson = Schema.fromJsonString(TelemetryPayload);
 const StrictBatchJson = Schema.fromJsonString(TelemetryBatchRequest);
-const StrictCanaryJson = Schema.fromJsonString(CanarySubmission);
 
 function decodeStrictJson<T>(
   schema: Schema.Codec<T, string, never, never>,
@@ -423,12 +397,6 @@ export function decodeStrictBatchJson(
   jsonText: string,
 ): Effect.Effect<TelemetryBatchRequest, TelemetryValidationError> {
   return decodeStrictJson(StrictBatchJson, jsonText);
-}
-
-export function decodeStrictCanaryJson(
-  jsonText: string,
-): Effect.Effect<CanarySubmission, TelemetryValidationError> {
-  return decodeStrictJson(StrictCanaryJson, jsonText);
 }
 
 export function getPlanTiersForProvider(provider: Provider): ReadonlyArray<PlanTierMeta> {

@@ -7,12 +7,12 @@ import {
   kvCacheStoreLayer,
   r2SnapshotStoreLayer,
 } from "./adapters/cloudflare.ts";
-import { liveGitHubAuthLayer } from "./adapters/github.ts";
 import { httpAlertWebhookLayer } from "./adapters/memory.ts";
 import { QuotaNerfCache, QuotaNerfDb, QuotaNerfSnapshots } from "./resources.ts";
 import { handleApiRequest } from "./router.ts";
 import { runHourlyAggregation, runNightlySnapshotExport } from "./services/aggregator.ts";
-import { ApiSecrets } from "./services/storage.ts";
+import { bootstrapPrices } from "./services/catalog.ts";
+import { runMaintenance } from "./services/maintenance.ts";
 
 function optionalRedacted(name: string, fallback: string) {
   return Config.withDefault(Config.Redacted(name), Redacted.make(fallback));
@@ -27,14 +27,13 @@ export default Cloudflare.Worker(
   "QuotaNerfApi",
   {
     main: import.meta.url,
-    domain: {
-      name: "quotanerf.micr.dev",
-    },
+    name: "quotanerf",
+    workersDev: true,
     assets: {
-      directory: "../../apps/web/dist",
+      directory: "./apps/web/dist",
       runWorkerFirst: ["/api/*", "/health"],
       htmlHandling: "drop-trailing-slash",
-      notFoundHandling: "single-page-application",
+      notFoundHandling: "none",
     },
   },
   Effect.gen(function* () {
@@ -42,51 +41,38 @@ export default Cloudflare.Worker(
     const kv = yield* Cloudflare.KV.ReadWriteNamespace(QuotaNerfCache);
     const bucket = yield* Cloudflare.R2.ReadWriteBucket(QuotaNerfSnapshots);
 
-    // Require production cryptographic secrets so deployment fails fast if unconfigured.
-    // Development fallbacks live strictly in apps/api/src/dev-server.ts.
-    const githubClientId = yield* optionalRedacted("GITHUB_CLIENT_ID", "");
-    const githubTokenSalt = yield* Config.Redacted("GITHUB_TOKEN_SALT");
-    const canarySigningSecret = yield* Config.Redacted("CANARY_SIGNING_SECRET");
+    const maintenanceUrl = yield* optionalRedacted("MAINTENANCE_WEBHOOK_URL", "");
     const alertWebhookUrl = yield* optionalRedacted("ALERT_WEBHOOK_URL", "");
 
-    const resolvedSalt = Redacted.value(githubTokenSalt).trim();
-    const resolvedCanarySecret = Redacted.value(canarySigningSecret).trim();
-    if (resolvedSalt.length < 8 || resolvedCanarySecret.length < 8) {
-      return yield* Effect.die(
-        new Error("GITHUB_TOKEN_SALT and CANARY_SIGNING_SECRET must be non-empty secrets (>= 8 chars)."),
-      );
-    }
-
     // Build the immutable Layer descriptor once; each Effect.provide binds it to that invocation's RuntimeContext.
-    const secretsLayer = Layer.succeed(ApiSecrets, {
-      githubTokenSalt: resolvedSalt,
-      canarySigningSecret: resolvedCanarySecret,
-      minGitHubAccountAgeDays: 30,
-    });
     const burstLayer = d1BurstStoreLayer(db);
     const cacheLayer = kvCacheStoreLayer(kv);
     const snapshotLayer = r2SnapshotStoreLayer(bucket);
     const webhookLayer = httpAlertWebhookLayer(Redacted.value(alertWebhookUrl));
-    const githubLayer = liveGitHubAuthLayer({
-      clientId: Redacted.value(githubClientId),
-    }).pipe(Layer.provide(Layer.mergeAll(burstLayer, secretsLayer)));
-
     const requestLayer = Layer.mergeAll(
       burstLayer,
       cacheLayer,
       snapshotLayer,
       webhookLayer,
-      secretsLayer,
-      githubLayer,
     );
 
     // Hourly quantile regression (Q20/Q25/Q30/Q50) + Nerf Shift detection + KV cache precompute.
     yield* Cloudflare.Workers.cron("0 * * * *", (controller) =>
       Effect.gen(function* () {
         const nowIso = formatUtcIso(new Date(controller.scheduledTime));
-        const res = yield* runHourlyAggregation(nowIso).pipe(Effect.provide(requestLayer));
+        const catalog = yield* bootstrapPrices(nowIso).pipe(
+          Effect.provide(requestLayer),
+          Effect.catch((err) => Effect.logError("Price bootstrap failed: " + err.message)),
+        );
+        const res = yield* runHourlyAggregation(nowIso, catalog || undefined).pipe(Effect.provide(requestLayer));
         yield* Effect.log(`Hourly aggregation finished: ${res.slicesProcessed} slices, ${res.alertsTriggered} alerts`);
       }).pipe(Effect.catch((err) => Effect.logError(`Hourly aggregation failed: ${err.message}`))),
+    );
+
+    yield* Cloudflare.Workers.cron("30 2 * * *", (controller) =>
+      runMaintenance(controller.scheduledTime, Redacted.value(maintenanceUrl).trim()).pipe(
+        Effect.provide(requestLayer),
+      ),
     );
 
     // Nightly anonymized JSON + CSV snapshot export to Cloudflare R2 (zero egress).

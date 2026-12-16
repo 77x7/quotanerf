@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +12,7 @@ import {
 } from "./sql-burst-store.ts";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const INIT_MIGRATION_PATH = path.resolve(CURRENT_DIR, "../../migrations/0001_init.sql");
+const MIGRATIONS = path.resolve(CURRENT_DIR, "../../migrations");
 
 function makeSqliteExecutor(db: DatabaseSync): SqlExecutor {
   const stmtCache = new Map<string, StatementSync>();
@@ -85,13 +85,21 @@ export interface SqliteBurstStoreHandle {
 
 /**
  * Create a real SQLite BurstStore backed by Node 24's built-in node:sqlite and
- * migrated with the exact D1 0001_init.sql schema. Pass ":memory:" for tests
+ * migrated with the D1 schema. Pass ":memory:" for tests
  * or a file path for local development.
  */
 export function createSqliteBurstStore(dbPath = ":memory:"): SqliteBurstStoreHandle {
   const db = new DatabaseSync(dbPath);
-  const schemaSql = readFileSync(INIT_MIGRATION_PATH, "utf8");
-  db.exec(schemaSql);
+  const applied = Number(db.prepare("PRAGMA user_version").get()?.["user_version"]);
+  for (const file of readdirSync(MIGRATIONS).filter(name => name.endsWith(".sql")).sort()) {
+    const version = Number.parseInt(file, 10);
+    if (version <= applied) continue;
+    const sql = readFileSync(path.join(MIGRATIONS, file), "utf8");
+    db.exec(`BEGIN;
+${sql}
+PRAGMA user_version = ${version};
+COMMIT;`);
+  }
   const store = createSqlBurstStore(makeSqliteExecutor(db));
   return {
     db,

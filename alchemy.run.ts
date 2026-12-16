@@ -7,13 +7,13 @@ import QuotaNerfApi from "./apps/api/src/worker.ts";
  * QuotaNerf Cloudflare Infrastructure-as-Effects stack.
  * Provisions D1 (with SQL migrations), KV (precomputed dashboard charts),
  * R2 (nightly anonymized JSON/CSV snapshots), Cron Triggers, static dashboard
- * assets, and the quotanerf.micr.dev custom domain.
+ * assets. Netlify routes quotanerf.micr.dev to the Worker.
  */
 export default Alchemy.Stack(
   "QuotaNerf",
   {
     providers: Cloudflare.providers(),
-    state: Cloudflare.state(),
+    state: Alchemy.localState(),
   },
   Effect.gen(function* () {
     const api = yield* QuotaNerfApi;

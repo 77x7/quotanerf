@@ -1,0 +1,68 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+func usageDirectoryACL() string {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return ""
+	}
+	return "D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")"
+}
+
+func createUsageDir(dir string) error {
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return err
+	}
+	sd, err := windows.SecurityDescriptorFromString(usageDirectoryACL())
+	if err != nil {
+		return err
+	}
+	return windows.CreateDirectory(p, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd})
+}
+
+func privateUsageDir(dir string) bool {
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	return err == nil && sd.String() != "" && strings.Replace(sd.String(), "D:PAI(", "D:P(", 1) == usageDirectoryACL()
+}
+
+func backgroundCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	const createNoWindow = 0x08000000
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	return cmd
+}
+
+func runnerDirectories() (string, string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", "", err
+	}
+	data := filepath.Dir(exe)
+	var settings struct {
+		ConfigDir string `json:"configDir"`
+		EnvPath   string `json:"envPath"`
+	}
+	if err := readJSON(filepath.Join(data, "quotanerf-sync.json"), &settings); err != nil {
+		return "", "", err
+	}
+	if !filepath.IsAbs(settings.ConfigDir) {
+		return "", "", errors.New("expected absolute configuration directory")
+	}
+	if err := os.Setenv("PATH", settings.EnvPath); err != nil {
+		return "", "", err
+	}
+	return settings.ConfigDir, data, nil
+}

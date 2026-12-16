@@ -1,80 +1,93 @@
-# QuotaNerf
+<div align="center">
+  <a href="https://quotanerf.micr.dev">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/proto-brand/quotanerf-horizontal-light.svg">
+      <img src="apps/web/public/proto-brand/quotanerf-horizontal.svg" width="360" alt="quotanerf">
+    </picture>
+  </a>
+  <p>track how much work you get out of 1% of your codex, claude code or antigravity quota over time.</p>
+  <a href="https://www.npmjs.com/package/quotanerf">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/npm/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=dark">
+      <img src="https://shieldcn.dev/npm/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=light" alt="npm version">
+    </picture>
+  </a>
+  <a href="https://www.npmjs.com/package/quotanerf">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/npm/dt/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=dark">
+      <img src="https://shieldcn.dev/npm/dt/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=light" alt="total npm downloads">
+    </picture>
+  </a>
+  <a href="https://github.com/Microck/quotanerf/actions/workflows/ci.yml">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/ci/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;workflow=ci.yml&amp;branch=main&amp;mode=dark">
+      <img src="https://shieldcn.dev/github/ci/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;workflow=ci.yml&amp;branch=main&amp;mode=light" alt="ci">
+    </picture>
+  </a>
+  <a href="https://github.com/Microck/quotanerf/blob/main/LICENSE">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/license/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=dark">
+      <img src="https://shieldcn.dev/github/license/Microck/quotanerf.svg?variant=secondary&amp;size=xs&amp;logo=false&amp;mode=light" alt="license">
+    </picture>
+  </a>
+</div>
 
-Open-source, privacy-first local companion and public dashboard that tracks how much compute AI coding subscriptions deliver per 1% of quota over time.
+## did they nerf my plan or did i just use it more?
 
-Targets OpenAI Codex CLI, Anthropic Claude Code, and Google Antigravity CLI (`agy`).
+hitting your limit by lunch feels pretty conclusive until you remember you spent the morning feeding an entire repo to a different model.
 
-## Why this exists
+[quotanerf](https://quotanerf.micr.dev) looks at how many tokens you used between two quota readings. if the same kind of work starts costing more of your quota, you can see when that changed and whether other people on the same plan saw it too.
 
-Developers paying $20 to $250/month for coding subscriptions have no objective way to tell whether a 5-hour or 7-day rolling limit tightened silently after a model launch or during weekday peak hours. QuotaNerf replaces anecdotes with two lines on every chart:
+you can [check the charts](https://quotanerf.micr.dev) without installing anything.
 
-1. **Canary ground truth.** Controlled benchmark accounts run a fixed coding prompt every 4 hours during exclusive-use windows and sign each measurement with HMAC-SHA256.
-2. **Community quantile estimate.** Opt-in developers contribute strictly numeric, enum-only burst deltas from local CLI logs, aggregated with equal-contributor Q20/Q25/Q30/Q50 quantile regression and contributor-level bootstrap confidence intervals.
+## see what you'd share
 
-## Quick start (CLI)
-
-The companion runs offline by default. Nothing leaves your machine unless you explicitly opt in.
-
-```bash
-npx quotanerf init
-quotanerf stats
-quotanerf --dry-run
+```sh
+npx -y quotanerf --dry-run
 ```
 
-To contribute anonymized bursts after auditing `--dry-run`:
+this prints the reports the collector can build from your local logs without uploading them. an empty list usually means it hasn't seen enough quota movement on a known plan yet.
 
-```bash
-quotanerf share enable
-quotanerf log
-quotanerf share disable
-quotanerf uninstall
+reports include the provider, plan, model, effort, cli version, timing, token counts, turns and quota change. a random installation id and a signing key let the server recognize repeat reports from the same install. your private key, prompts, code, file names and credentials stay on your machine.
+
+## contribute your usage
+
+```sh
+npx -y quotanerf share enable
 ```
 
-## Privacy guarantees
+this runs a check right away and schedules another every 15 minutes on windows, macos or linux. the collector exits between checks. while sharing is on, it checks daily for signed updates. add `--updates off` during setup to skip them.
 
-- **Zero credential access.** The CLI structurally refuses to open `auth.json`, `.credentials.json`, `.claude.json`, `antigravity-oauth-token`, or any OAuth/keyring file.
-- **Strict allowlist.** Outbound payloads accept only numbers and bounded enums (provider, tier, model slug, effort, semver, UTC hour buckets, token counts, and quota delta). Excess keys such as prompts, paths, repo names, or hostnames fail schema validation on both client and server.
-- **Zero idle overhead.** Uses an OS scheduled task (`launchd`, `systemd --user`, or Windows Task Scheduler) that wakes every 15 minutes, reads only newly appended log bytes from the saved offset, posts ~300 bytes if a settled burst is ready, and exits.
-- **No IP persistence.** Rate limiting stays strictly in Worker isolate memory. GitHub OAuth device flow checks account age (>= 30 days) and stores only a one-way salted SHA-256 hash.
+if you use claude code, setup wraps your status line and keeps your existing command. when quota readings are missing, the collector can open claude in safe mode to read `/usage`. it can grant persistent trust to a new, empty private folder it creates for this check. claude can use extra memory and run managed hooks. antigravity setup can also add a status line reader if you don't have a custom one.
 
-## Monorepo layout
+| what you want to do | command |
+| --- | --- |
+| check each provider and the last upload | `npx -y quotanerf share status` |
+| inspect past uploads | `npx -y quotanerf log` |
+| pause sharing | `npx -y quotanerf share disable` |
+| remove the collector and its hooks | `npx -y quotanerf uninstall` |
 
-```text
-quotanerf/
-├── alchemy.run.ts          # Cloudflare Workers, D1, KV, R2, Cron, DNS via Alchemy
-├── packages/
-│   ├── shared/             # Effect v4 schemas, frozen pricing, quantile regression, physics filters
-│   └── cli/                # `quotanerf` companion CLI, incremental log parsers, canary runner
-└── apps/
-    ├── api/                # Cloudflare Worker (Effect router, D1/KV/R2, hourly + nightly crons)
-    └── web/                # Public dashboard (quotanerf.micr.dev)
-```
+see the [cli guide](packages/cli/README.md) for provider setup and update settings.
 
-## Local development
+## reading the charts
 
-Requires Node 22+ and pnpm 12+.
+say the same workload used to take 2% of your quota and now takes 3%. that's 50% more quota for the same work. to make different sessions comparable, quotanerf estimates how much of a fixed coding workload fits in a full window and prices it at frozen api rates. the dollar figure is an estimate, not a bill. here's [the math](docs/methodology.md).
 
-```bash
-pnpm install
-pnpm typecheck
-pnpm lint
-pnpm test
-pnpm build
-```
+a report can show up in the count before there's anything to compare it with. comparisons need older and newer readings for the same plan, model, effort and quota window. two machines on one account can also spend the same quota, so two installs don't necessarily mean two independent subscriptions.
 
-Run the local SQLite-backed API (seeded through the real hourly aggregation and nightly snapshot pipeline) alongside the Vite dashboard:
+## run it locally
 
-```bash
+use node 24, pnpm 12.11.2 and go 1.22 or newer.
+
+```sh
+pnpm install --frozen-lockfile
 pnpm dev:api
-pnpm dev:web
 ```
 
-Deploy the Cloudflare stack with Alchemy:
+in another terminal, run `pnpm dev:web` and open [localhost:5173](http://localhost:5173). the api runs on port 8787 with sample data in memory. set `QUOTANERF_NO_SEED=1` for an empty database or `QUOTANERF_DB_PATH` to keep a local sqlite file between runs.
 
-```bash
-cp .env.example .env
-pnpm build
-pnpm deploy
-```
+the [collector](packages/cli), [report schemas and estimates](packages/shared), [api](apps/api) and [dashboard](apps/web) live in this repo. see [contributing](CONTRIBUTING.md), [self-hosting](docs/self-hosting.md) and [reporting a security issue](SECURITY.md).
 
-See [docs/methodology.md](docs/methodology.md) for the exact statistical model, provider log parsers, and alert quorum rules.
+## license
+
+[mit](LICENSE) for the project code. the mit license excludes the bundled fonts. adapter mono and neue haas unica are included with permission and remain subject to their respective licenses. see the [ibm](apps/web/public/fonts/ibm-ofl.txt) and [newsreader](apps/web/public/fonts/newsreader-ofl.txt) notices.

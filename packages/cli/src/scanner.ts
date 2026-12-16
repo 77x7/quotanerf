@@ -1,14 +1,18 @@
 import { execFile } from "node:child_process";
-import { access } from "node:fs/promises";
+import { stat } from "node:fs/promises";
+import path from "node:path";
+import { Option, Schema } from "effect";
 import { promisify } from "node:util";
 import {
+  MIN_REPORT_DELTA,
   computeTokenUsd,
+  totalTokensOf,
   fitWeightedQuantileRegression,
   formatUtcIso,
   PROVIDERS,
   resolveTokenPrices,
   WINDOW_TYPES,
-  type Provider,
+  Provider,
   type TelemetryPayload,
   type WindowType,
 } from "@quotanerf/shared";
@@ -26,10 +30,11 @@ import {
   type StoredQuotaAnchor,
   type StoredTurnEvent,
 } from "./config.ts";
-import { pollAgyUsageCli, scanAntigravityLogs } from "./parsers/antigravity.ts";
-import { scanClaudeLogs } from "./parsers/claude.ts";
+import { agyEnvironment, pollAgyUsageCli, scanAntigravityLogs } from "./parsers/antigravity.ts";
+import { queryClaude, scanClaudeLogs } from "./parsers/claude.ts";
 import { scanCodexLogs } from "./parsers/codex.ts";
 import {
+  scanAppendedLines,
   latestQuotaForWindow,
   type ProviderScanResult,
   type QuotaSnapshotEvent,
@@ -41,17 +46,28 @@ const execFileAsync = promisify(execFile);
 export interface DetectedProviderCli {
   readonly provider: Provider;
   readonly binary: string;
-  readonly installed: boolean;
+  readonly source: "cli" | "data_only" | "not_detected" | "broken";
+  readonly notice?: string | undefined;
+  readonly hasLocalData?: boolean;
   readonly version: string | null;
 }
 
 async function dirExists(dirPath: string): Promise<boolean> {
   try {
-    await access(dirPath);
-    return true;
+    return (await stat(dirPath)).isDirectory();
   } catch {
     return false;
   }
+}
+
+async function commandMissing(code: string | undefined, binary: string, env: NodeJS.ProcessEnv) {
+  if (code !== "EACCES") return code === "ENOENT";
+  // A directory named like the command on PATH also causes EACCES on Unix.
+  for (const dir of (env["PATH"] ?? "").split(path.delimiter)) {
+    const entry = await stat(path.join(dir, binary)).catch(() => undefined);
+    if (entry?.isFile()) return false;
+  }
+  return true;
 }
 
 export async function detectInstalledClis(
@@ -68,27 +84,114 @@ export async function detectInstalledClis(
   ];
 
   return Promise.all(
-    candidates.map(async (item) => {
+    candidates.map(async (item): Promise<DetectedProviderCli> => {
+      const env = item.provider === "antigravity" ? await agyEnvironment(paths?.homeDir) : process.env;
       try {
-        const out = await execFileAsync(item.binary, ["--version"], { timeout: 2_500 });
-        const firstLine = out.stdout.trim().split("\n")[0] ?? out.stderr.trim().split("\n")[0] ?? "";
+        const out = item.provider === "claude"
+          ? await queryClaude(["--version"], 2500)
+          : await execFileAsync(item.binary, ["--version"], { env, timeout: 2500, windowsHide: true });
+        const firstLine = (out.stdout.trim() || out.stderr.trim()).split("\n")[0] ?? "";
         return {
           provider: item.provider,
           binary: item.binary,
-          installed: true,
+          source: "cli",
+          notice: "npmLauncher" in out ? "Using Claude’s npm launcher. Check your installation with claude --version." : undefined,
           version: firstLine.length > 0 ? firstLine : null,
         };
-      } catch {
-        const logsFound = item.logDir !== undefined ? await dirExists(item.logDir) : false;
+      } catch (error) {
+        const logsFound = item.logDir !== undefined && await dirExists(item.logDir);
+        const code = error instanceof Error && "code" in error && Schema.is(Schema.String)(error.code) ? error.code : undefined;
+        if (!await commandMissing(code, item.binary, env)) {
+          return {
+            provider: item.provider, binary: item.binary, source: "broken", version: null, hasLocalData: logsFound,
+            notice: `Run ${item.binary} --version to see the error, then repair the installation.`,
+          };
+        }
         return {
           provider: item.provider,
           binary: item.binary,
-          installed: logsFound,
-          version: logsFound ? "logs present" : null,
+          source: logsFound ? "data_only" : "not_detected",
+          version: null,
         };
       }
     }),
   );
+}
+
+const UploadReceipt = Schema.fromJsonString(Schema.Struct({
+  sent_at: Schema.String,
+  status: Schema.Int,
+  payload: Schema.Struct({
+    provider: Provider, end_ts: Schema.String,
+    delta_input_tokens: Schema.Int, delta_cached_tokens: Schema.Int,
+    delta_cache_write_tokens: Schema.optionalKey(Schema.Int), delta_output_tokens: Schema.Int, delta_reasoning_tokens: Schema.Int,
+  }),
+}));
+
+const probeAdvice = new Map(Object.entries({
+  unsafe_folder: "Claude needs an empty, private claude-usage directory in the QuotaNerf data folder.",
+  signed_out: "Sign in to Claude Code on this machine.",
+  trust_required: "Open Claude in the claude-usage folder inside QuotaNerf’s data directory and review its trust prompt.",
+  unavailable: "Open Claude Code and check whether /usage shows percentages and reset times.",
+  unknown_plan: "Claude did not identify this subscription. Check your plan in Claude Code.",
+  launch_failed: "Check that claude --version works and update Claude Code.",
+}));
+
+export async function collectionHealth(paths: CliPaths, config: CliConfig, detected: readonly DetectedProviderCli[]) {
+  const state = await readState(paths);
+  const decodeReceipt = Schema.decodeUnknownOption(UploadReceipt);
+  const receipts = new Map<Provider, { sent: string; usage: string; quotaOnly: boolean }>();
+  await scanAppendedLines({
+    filePath: paths.sentLogFile, previousOffset: 0,
+    onLine: line => {
+      const row = decodeReceipt(line);
+      if (Option.isNone(row)) return;
+      const { payload, sent_at, status } = row.value;
+      if (status < 200 || status >= 300) return;
+      const previous = receipts.get(payload.provider);
+      if (previous && Date.parse(previous.usage) > Date.parse(payload.end_ts)) {
+        previous.sent = sent_at;
+        return;
+      }
+      receipts.set(payload.provider, { sent: sent_at, usage: payload.end_ts, quotaOnly: totalTokensOf(payload) === 0 });
+    },
+  }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  const now = Date.now();
+  const providers = Object.fromEntries(detected.map(({ provider, source }) => {
+    const receipt = receipts.get(provider);
+    const anchor = state.pending_anchors.filter(q => q.provider === provider)
+      .sort((a, b) => b.timestamp_ms - a.timestamp_ms)[0];
+    const sample = state.last_quota_ms?.[provider] ?? anchor?.timestamp_ms;
+    const queued = state.pending_uploads.filter(entry => entry.payload.provider === provider).length;
+    const tier = config.plan_tiers[provider] ?? anchor?.detected_plan_tier;
+    const probe = provider === "claude" ? state.claude_probe : undefined;
+    const advice = probe && probe.checked_ms >= (sample ?? 0) ? probeAdvice.get(probe.outcome) : undefined;
+    function reason() {
+      if (!config.sharing_enabled) return "Sharing is paused.";
+      if (queued) return "Reports are waiting for upload. Check the network and run quotanerf sync.";
+      if (advice) return advice;
+      if (source === "not_detected") return "No CLI or usage logs found.";
+      if (!sample) return "Waiting for a quota reading.";
+      if (!tier) return "No recognized plan for the latest quota reading.";
+      if (now - sample > 86400000) return "No new quota reading in the past 24 hours.";
+      if (anchor && anchor.used_percent >= 100 && Date.parse(anchor.resets_at_iso) > now) {
+        return "Quota exhausted. Waiting for the next reset.";
+      }
+      if (receipt && now - Date.parse(receipt.usage) < 86400000) {
+        return receipt.quotaOnly ? "Quota changed without matching local tokens. Sent for diagnostics only." : "Uploaded recent usage.";
+      }
+      if (!state.pending_turns.some(turn => turn.provider === provider)) return "Waiting for local token usage after a quota reading.";
+      return `Waiting for a change of ${MIN_REPORT_DELTA["5h"]} percentage points in five hours or ${MIN_REPORT_DELTA["7d"]} in a week.`;
+    }
+    return [provider, {
+      status: reason(), plan: tier ?? null, last_quota_at: sample ? new Date(sample).toISOString() : null,
+      last_upload_at: receipt?.sent ?? null, latest_uploaded_usage_at: receipt?.usage ?? null, queued,
+    }];
+  }));
+  const last = state.last_sync_at;
+  return { last_check_at: last ?? null, check_overdue: config.scheduler_installed && (!last || now - Date.parse(last) > 3600000), providers };
 }
 
 export interface ScanSingleProviderOptions {
@@ -120,9 +223,10 @@ export async function scanSingleProvider(
     });
   }
   if (options.pollAgy) {
-    await pollAgyUsageCli(options.paths.antigravityQuotaFile).catch(() => []);
+    await pollAgyUsageCli(options.paths.antigravityQuotaFile, undefined, options.paths.homeDir).catch(() => []);
   }
   return scanAntigravityLogs({
+    homeDir: options.paths.homeDir,
     brainDir: options.paths.antigravityBrainDir,
     settingsFilePath: options.paths.antigravitySettingsFile,
     quotaFilePath: options.paths.antigravityQuotaFile,
@@ -138,7 +242,7 @@ function dedupeQuotas(
   const seen = new Set<string>();
   const out: Array<QuotaSnapshotEvent> = [];
   for (const q of [...prior, ...fresh]) {
-    const k = `${q.window_type}|${q.timestamp_ms}|${q.used_percent}|${q.resets_at_iso}`;
+    const k = `${q.window_type}|${q.timestamp_ms}|${q.used_percent}|${q.resets_at_iso}|${q.detected_plan_tier ?? ""}`;
     if (seen.has(k)) continue;
     seen.add(k);
     out.push(q);
@@ -226,7 +330,9 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
   }
 
   const newlyBuilt: Array<BuiltBurstEntry> = [];
+  const lastQuota = { ...state.last_quota_ms };
   for (const scan of scans) {
+    for (const q of scan.quotas) lastQuota[q.provider] = Math.max(lastQuota[q.provider] ?? 0, q.timestamp_ms);
     const mergedQuotas = isDryRun
       ? scan.quotas
       : dedupeQuotas(
@@ -241,7 +347,7 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
 
     const carried = buildSettledBurstsWithCarryover({
       provider: scan.provider,
-      planTier: getConfiguredPlanTier(config, scan.provider) ?? scan.detectedPlanTier,
+      planTier: getConfiguredPlanTier(config, scan.provider),
       machineId: config.machine_id,
       turns: mergedTurns,
       quotas: mergedQuotas,
@@ -264,6 +370,8 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
   }
 
   const nextState: CliState = {
+    ...state,
+    last_quota_ms: lastQuota,
     version: 1,
     cursors: [...cursors.values()],
     claude_watermarks: [...watermarks.values()],
@@ -299,7 +407,7 @@ export interface LocalProviderStatRow {
   readonly window_type: WindowType;
   readonly burst_count: number;
   readonly total_turns: number;
-  readonly total_api_usd: number;
+  readonly total_api_usd: number | null;
   readonly total_delta_pct: number;
   readonly implied_window_q25_usd: number | null;
   readonly implied_window_q50_usd: number | null;
@@ -325,23 +433,27 @@ export function summarizeLocalStats(
 
       let totalTurns = 0;
       let totalUsd = 0;
+      const localObs = [];
       let totalDeltaPct = 0;
       for (const p of matching) {
         totalTurns += p.turns;
         totalDeltaPct += p.delta_pct;
-        totalUsd += computeTokenUsd(p, resolveTokenPrices(p.provider, p.model));
+        const rates = resolveTokenPrices(p.provider, p.model);
+        if (rates) {
+          totalUsd += computeTokenUsd(p, rates);
+          localObs.push({ ...p, contributor_hash: "local" });
+        }
       }
 
-      const localObs = matching.map((p) => ({ ...p, contributor_hash: "local" }));
-      const fit25 = matching.length > 0 ? fitWeightedQuantileRegression(localObs, scan.provider, 0.25) : null;
-      const fit50 = matching.length > 0 ? fitWeightedQuantileRegression(localObs, scan.provider, 0.5) : null;
+      const fit25 = localObs.length > 0 ? fitWeightedQuantileRegression(localObs, scan.provider, 0.25) : null;
+      const fit50 = localObs.length > 0 ? fitWeightedQuantileRegression(localObs, scan.provider, 0.5) : null;
 
       rows.push({
         provider: scan.provider,
         window_type: windowType,
         burst_count: matching.length,
         total_turns: totalTurns,
-        total_api_usd: Number(totalUsd.toFixed(2)),
+        total_api_usd: localObs.length === matching.length ? Number(totalUsd.toFixed(2)) : null,
         total_delta_pct: Number(totalDeltaPct.toFixed(2)),
         implied_window_q25_usd: fit25 !== null && fit25.impliedWindowUsd > 0 ? fit25.impliedWindowUsd : null,
         implied_window_q50_usd: fit50 !== null && fit50.impliedWindowUsd > 0 ? fit50.impliedWindowUsd : null,

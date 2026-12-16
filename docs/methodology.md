@@ -19,19 +19,28 @@ For each provider, QuotaNerf plugs $\hat{\beta}_k$ into a frozen reference codin
 
 $$V_{\text{window}} = \frac{100}{\sum_k \hat{\beta}_k T^{\text{ref}}_k} \cdot C^{\text{ref}}$$
 
-Freezing both the token mix and list prices guarantees that changes in model popularity, prompt cache hit rates, or provider API pricing cannot masquerade as a subscription nerf.
+The server matches the provider and model ID exactly. A single quota delta cannot be split reliably across several models. The CLI labels these intervals `mixed` and only reports individual model IDs for single-model intervals. Reports without a verified rate stay in the raw audit export but cannot count toward a finding, a quorum or a dollar estimate. The CLI sends token counts, so adding a price on the server needs no client release. Offline estimates use the catalog bundled with that CLI.
+
+## Maintenance
+
+Each day the server cross-checks the standard text prices from [OpenAI](https://developers.openai.com/api/docs/pricing), [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) and [Google](https://aistudio.google.com/docs/pricing.md) against the exact provider and model ID in [Models.dev](https://models.dev/api.json). It approves a price only when both sources agree on input, output, cached input and any separate cache write charge. It uses the short cache write rate and counts thinking tokens at the output rate. It skips ambiguous tiers, missing rates and conflicts, then retries automatically on the next run. No report data goes to these sources.
+
+D1 keeps each approved revision. The first verified rate for each new model joins the frozen comparison table. Later changes update only the last verified prices in `/api/v1/methodology`, so a price change alone cannot move the quota chart. Previously published reference rates remain fixed. A failed fetch leaves prior approvals intact.
+
+The check groups community reports by receipt day in UTC. For each provider it flags a drop of at least 70% against the previous seven days' median when that median is at least 20 reports. With at least 10 reports, the check flags a possible parser problem if 20% lack model IDs or 20% fail quota checks. These are warnings, not proof of a broken parser. No extra client telemetry is collected.
+
+Set the private Worker secret `MAINTENANCE_WEBHOOK_URL` to receive one JSON message with a `content` field when new exceptions appear. Without a destination the Worker logs findings. Unchanged issues stay quiet until they clear and recur. Each day at 02:30 UTC, the Worker checks the previous UTC day. Signed benchmark runs can reveal new models but do not count toward reporting volume.
 
 ## Provider data sources
 
 | Provider | Token source | Quota source | Credentials read |
 | :--- | :--- | :--- | :--- |
 | Codex CLI | `~/.codex/sessions/**/rollout-*.jsonl` (`token_count` events, converted to mutually exclusive counts) | Same file (`rate_limits`, classified by `window_minutes`, never by position) | None |
-| Claude Code | `~/.claude/projects/**/*.jsonl` (streaming `assistant` records deduplicated by `message.id`, max `output_tokens`) | Official `statusLine` stdin JSON via non-destructive `~/.claude/settings.json` wrapper | None |
-| Antigravity CLI | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl` (`PLANNER_RESPONSE` steps) | `agy usage --json` (fallback: `agy -p "/usage" --output-format json`) | None |
+| Claude Code | `~/.claude/projects/**/*.jsonl` (streaming `assistant` records deduplicated by `message.id`, max `output_tokens`) | Claude Code status line or a scheduled `/usage` check in a private folder | None |
+| Antigravity CLI | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl` and T3-managed transcripts (`PLANNER_RESPONSE` steps) | `agy usage --json` (fallback: `agy -p "/usage" --output-format json`) | None |
 
-## Layered anti-spoofing and nerf alert quorum
+## Comparing installations and confirming a change
 
-1. **Controlled canary benchmarks.** Signed HMAC-SHA256 runs on deterministic prompts during idle windows establish unforgeable ground truth.
-2. **GitHub Sybil cap.** One-time GitHub OAuth device flow checks account age (>= 30 days), stores only a salted SHA-256 hash, and enforces at most 1 accepted vote per contributor per `(provider, plan_tier, window_type, hour)`.
-3. **Server-side physics and overlap filtering.** Exact `[start_ts, end_ts]` interval-overlap checks drop concurrent cross-machine bleed for the same contributor while keeping sequential work inside the same hour. Positive-delta, zero-token bursts are retained under `web_bleed_diagnostic` rather than dropped silently. Group aggregation discards observations beyond $3 \times \text{MAD}$.
-4. **Public alert quorum.** A shift banner activates at `canary_confirmed` when >= 2 recent canary runs drop >= 15% against the 7-day baseline, or at `community_quorum` when >= 25 independent contributors shift >= 15% in the same direction with non-overlapping 95% contributor-bootstrapped confidence intervals.
+Each accepted installation counts immediately. The server pairs earlier and recent observations from the same installation, provider, plan, quota window, model and reasoning effort. It combines matching workloads into one vote per installation. An installation identifies a signing key. Several installations can share one subscription.
+
+A single matched installation can produce a comparison. A median drop of at least 15% with at least five installations down by that much triggers a watch. Confirmation requires at least 25 such installations and non-overlapping confidence intervals for the baseline and recent estimates.

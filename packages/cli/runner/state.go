@@ -1,0 +1,171 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+)
+
+type Paths struct {
+	HomeDir                                                                                                                  string
+	CodexSessionsDir, ClaudeProjectsDir, ClaudeQuotaFile, AntigravityBrainDir, AntigravitySettingsFile, AntigravityQuotaFile string
+}
+
+type Cursor struct {
+	Path               string `json:"path"`
+	Offset             int64  `json:"offset"`
+	InodeSize          int64  `json:"inode_size"`
+	CliVersion         string `json:"cli_version,omitempty"`
+	Model              string `json:"model,omitempty"`
+	ReasoningEffort    string `json:"reasoning_effort,omitempty"`
+	LastTotalInput     int64  `json:"last_total_input,omitempty"`
+	LastTotalCached    int64  `json:"last_total_cached,omitempty"`
+	LastTotalOutput    int64  `json:"last_total_output,omitempty"`
+	LastTotalReasoning int64  `json:"last_total_reasoning,omitempty"`
+}
+
+type Watermark struct {
+	MessageID        string `json:"message_id"`
+	InputTokens      int64  `json:"input_tokens"`
+	CachedTokens     int64  `json:"cached_tokens"`
+	CacheWriteTokens int64  `json:"cache_write_tokens"`
+	OutputTokens     int64  `json:"output_tokens"`
+}
+
+type Turn struct {
+	Provider         string `json:"provider"`
+	TimestampMs      int64  `json:"timestamp_ms"`
+	TimestampIso     string `json:"timestamp_iso"`
+	Model            string `json:"model"`
+	ReasoningEffort  string `json:"reasoning_effort"`
+	CliVersion       string `json:"cli_version"`
+	InputTokens      int64  `json:"input_tokens"`
+	CachedTokens     int64  `json:"cached_tokens"`
+	CacheWriteTokens int64  `json:"cache_write_tokens"`
+	OutputTokens     int64  `json:"output_tokens"`
+	ReasoningTokens  int64  `json:"reasoning_tokens"`
+	Turns            int64  `json:"turns"`
+}
+
+type Quota struct {
+	Provider         string  `json:"provider"`
+	TimestampMs      int64   `json:"timestamp_ms"`
+	TimestampIso     string  `json:"timestamp_iso"`
+	WindowType       string  `json:"window_type"`
+	UsedPercent      float64 `json:"used_percent"`
+	ResetsAtIso      string  `json:"resets_at_iso"`
+	DetectedPlanTier string  `json:"detected_plan_tier,omitempty"`
+	Model            string  `json:"model,omitempty"`
+	CliVersion       string  `json:"cli_version,omitempty"`
+}
+
+type Report struct {
+	SchemaVersion         int     `json:"schema_version"`
+	Provider              string  `json:"provider"`
+	PlanTier              string  `json:"plan_tier"`
+	Model                 string  `json:"model"`
+	ReasoningEffort       string  `json:"reasoning_effort"`
+	CliVersion            string  `json:"cli_version"`
+	WindowType            string  `json:"window_type"`
+	WindowResetsAtBucket  string  `json:"window_resets_at_bucket"`
+	BucketUtc             string  `json:"bucket_utc"`
+	StartTs               string  `json:"start_ts"`
+	EndTs                 string  `json:"end_ts"`
+	MachineID             string  `json:"machine_id"`
+	DeltaPct              float64 `json:"delta_pct"`
+	DeltaInputTokens      int64   `json:"delta_input_tokens"`
+	DeltaCachedTokens     int64   `json:"delta_cached_tokens"`
+	DeltaCacheWriteTokens int64   `json:"delta_cache_write_tokens,omitempty"`
+	DeltaOutputTokens     int64   `json:"delta_output_tokens"`
+	DeltaReasoningTokens  int64   `json:"delta_reasoning_tokens"`
+	Turns                 int64   `json:"turns"`
+}
+
+type Entry struct {
+	Key     string `json:"key"`
+	Payload Report `json:"payload"`
+}
+
+type State struct {
+	ClaudeProbe      *claudeProbe     `json:"claude_probe,omitempty"`
+	LastQuotaMs      map[string]int64 `json:"last_quota_ms,omitempty"`
+	Version          int              `json:"version"`
+	Cursors          []Cursor         `json:"cursors"`
+	ClaudeWatermarks []Watermark      `json:"claude_watermarks"`
+	EmittedBurstKeys []string         `json:"emitted_burst_keys"`
+	PendingAnchors   []Quota          `json:"pending_anchors"`
+	PendingTurns     []Turn           `json:"pending_turns"`
+	PendingUploads   []Entry          `json:"pending_uploads"`
+	LastSyncAt       string           `json:"last_sync_at,omitempty"`
+}
+
+type Config struct {
+	AutoUpdates    *bool             `json:"auto_updates"`
+	Version        int               `json:"version"`
+	MachineID      string            `json:"machine_id"`
+	ApiBaseUrl     string            `json:"api_base_url"`
+	SharingEnabled bool              `json:"sharing_enabled"`
+	PlanTiers      map[string]string `json:"plan_tiers"`
+}
+
+var forbidden = regexp.MustCompile(`(?i)^(auth\.json$|\.credentials\.json$|\.claude\.json$|credentials\.json$|antigravity-oauth-token$|oauth[_-]?token|\.netrc$)`)
+
+func safePath(path string) error {
+	if forbidden.MatchString(filepath.Base(path)) {
+		return errors.New("refusing credential path")
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, lerr := os.Lstat(path); lerr == nil {
+			return errors.New("refusing dangling link")
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if forbidden.MatchString(filepath.Base(resolved)) {
+		return errors.New("refusing credential link")
+	}
+	return nil
+}
+
+func readJSON(path string, value any) error {
+	if err := safePath(path); err != nil {
+		return err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return json.NewDecoder(f).Decode(value)
+}
+
+func (s *State) save(path string) error {
+	s.LastSyncAt = time.Now().UTC().Format(time.RFC3339)
+	return saveJSON(path, s)
+}
+
+func saveJSON(path string, value any) error {
+	if err := safePath(path); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".state-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = json.NewEncoder(f).Encode(value)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
+}

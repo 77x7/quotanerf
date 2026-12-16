@@ -4,13 +4,15 @@ import {
   resolveTokenPrices,
   totalTokensOf,
   type TokenCountVector,
+  type TokenPriceRates,
 } from "./pricing.ts";
 import type { BetaWeights, Provider } from "./schemas.ts";
 
 export interface QuotaObservation extends TokenCountVector {
   readonly contributor_hash: string;
   readonly delta_pct: number;
-  readonly model?: string | undefined;
+  readonly model: string;
+  readonly rates?: TokenPriceRates;
 }
 
 export interface QuantileFitResult {
@@ -142,7 +144,8 @@ function prepareDataset(
   observations: ReadonlyArray<QuotaObservation>,
   provider: Provider,
 ): PreparedDataset {
-  const valid = observations.filter(isValidObservation);
+  const valid = observations.filter(obs => isValidObservation(obs) &&
+    (obs.rates ?? resolveTokenPrices(provider, obs.model)) !== undefined);
   const n = valid.length;
   const features = new Float64Array(n * FEATURE_COUNT);
   const targets = new Float64Array(n);
@@ -158,11 +161,11 @@ function prepareDataset(
     features[base + 3] = obs.delta_output_tokens / 1_000_000;
     features[base + 4] = obs.delta_reasoning_tokens / 1_000_000;
     targets[i] = obs.delta_pct;
-    const usd = computeTokenUsd(obs, resolveTokenPrices(provider, obs.model));
+    const usd = computeTokenUsd(obs, obs.rates ?? resolveTokenPrices(provider, obs.model)!);
     ratios[i] = usd > 1e-6 ? obs.delta_pct / usd : 0;
   }
 
-  const ref = resolveTokenPrices(provider, REFERENCE_WORKLOADS[provider].referenceModel);
+  const ref = resolveTokenPrices(provider, REFERENCE_WORKLOADS[provider].referenceModel)!;
   return {
     valid,
     features,
@@ -415,7 +418,8 @@ export function fitWeightedQuantileRegression(
 }
 
 export function estimateBurstImpliedUsd(obs: QuotaObservation, provider: Provider): number {
-  const rates = resolveTokenPrices(provider, obs.model);
+  const rates = obs.rates ?? resolveTokenPrices(provider, obs.model);
+  if (!rates) return 0;
   const usd = computeTokenUsd(obs, rates);
   if (obs.delta_pct <= 0 || usd <= 0) return 0;
   return Number(((usd / obs.delta_pct) * 100).toFixed(2));

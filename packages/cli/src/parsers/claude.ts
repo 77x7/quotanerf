@@ -1,19 +1,29 @@
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Option, Schema } from "effect";
-import { formatUtcIso } from "@quotanerf/shared";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { formatUtcIso, type PlanTier } from "@quotanerf/shared";
 import type { ClaudeMessageWatermark, FileCursor } from "../config.ts";
 import { assertPathNotCredential } from "../paths.ts";
 import {
   normalizeCliVersion,
   normalizeModelId,
-  readAppendedBytes,
   readStoredQuotaFile,
+  scanAppendedLines,
+  STREAM_CHUNK_BYTES,
   unixSecondsToIsoUtc,
   walkMatchingFiles,
   type ProviderScanResult,
   type TokenTurnEvent,
 } from "./types.ts";
+
+const BUF_ASSISTANT = Buffer.from("assistant");
+const BUF_USAGE = Buffer.from("usage");
+
+function isRelevantClaudeLineBytes(lineBytes: Buffer): boolean {
+  return lineBytes.includes(BUF_ASSISTANT) && lineBytes.includes(BUF_USAGE);
+}
 
 const ClaudeUsage = Schema.Struct({
   input_tokens: Schema.optionalKey(Schema.Finite),
@@ -36,6 +46,74 @@ const ClaudeProjectLine = Schema.Struct({
     }),
   ),
 });
+
+const ClaudeStatus = Schema.fromJsonString(Schema.Struct({
+  loggedIn: Schema.Boolean,
+  subscriptionType: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  planTier: Schema.optionalKey(Schema.NullOr(Schema.String)),
+}));
+
+export function claudePlanFromStatus(text: string): PlanTier | undefined {
+  const decoded = Schema.decodeUnknownOption(ClaudeStatus)(text);
+  if (Option.isNone(decoded) || !decoded.value.loggedIn) return undefined;
+  const { subscriptionType, planTier } = decoded.value;
+  switch (subscriptionType?.toLowerCase()) {
+    case "team": return "claude_team";
+    case "pro": return "claude_pro_20";
+    case "ultra": return "claude_ultra";
+    case "max":
+      if (planTier === "max_5x") return "claude_max_100";
+      if (planTier === "max_20x") return "claude_max_200";
+  }
+  return undefined;
+}
+
+const runClaude = promisify(execFile);
+
+// npm can leave a placeholder in bin/claude.exe when install scripts are disabled.
+// Only use the launcher shipped beside the selected Claude package.
+async function npmLauncher() {
+  for (const dir of (process.env["PATH"] ?? "").split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    const command = await realpath(path.join(dir, process.platform === "win32" ? "claude.cmd" : "claude")).catch(() => undefined);
+    if (!command) continue;
+    const root = process.platform === "win32"
+      ? path.join(path.dirname(command), "node_modules", "@anthropic-ai", "claude-code")
+      : path.dirname(path.dirname(command));
+    if (process.platform !== "win32" && !command.endsWith("/@anthropic-ai/claude-code/bin/claude.exe")) return;
+    const launcher = path.join(root, "cli-wrapper.cjs");
+    if (await realpath(launcher).catch(() => undefined) !== launcher) {
+      throw new Error("Claude’s npm launcher is missing or invalid.");
+    }
+    return launcher;
+  }
+}
+
+export async function queryClaude(args: string[], timeout: number) {
+  const options = { timeout, maxBuffer: 65536, windowsHide: true };
+  try {
+    return await runClaude("claude", args, options);
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error)) throw error;
+    const placeholder = error.code === 126 && "stderr" in error && Schema.is(Schema.String)(error.stderr) &&
+      error.stderr.includes("claude native binary not installed");
+    if (!placeholder && !(process.platform === "win32" && error.code === "ENOENT")) throw error;
+    const launcher = await npmLauncher();
+    if (!launcher) throw error;
+    const output = await runClaude(process.execPath, [launcher, ...args], options);
+    return { ...output, npmLauncher: true };
+  }
+}
+
+export async function detectClaudePlan(): Promise<PlanTier | undefined> {
+  try {
+    const { stdout } = await queryClaude(["auth", "status", "--json"], 3000);
+    return claudePlanFromStatus(stdout);
+  } catch {
+    // Status can contain account details. Never log the response or subprocess error.
+    return undefined;
+  }
+}
 
 const ClaudeStatusLineWindow = Schema.Struct({
   used_percentage: Schema.Finite,
@@ -60,11 +138,10 @@ const ClaudeStatusLineInput = Schema.Struct({
 
 const ClaudeSettings = Schema.Struct({
   statusLine: Schema.optionalKey(
-    Schema.Struct({
-      type: Schema.optionalKey(Schema.String),
-      command: Schema.optionalKey(Schema.String),
-      padding: Schema.optionalKey(Schema.Finite),
-    }),
+    Schema.StructWithRest(
+      Schema.Struct({ type: Schema.optionalKey(Schema.String), command: Schema.String }),
+      [Schema.Record(Schema.String, Schema.Json)],
+    ),
   ),
 });
 
@@ -97,6 +174,7 @@ export async function recordClaudeStatusLineSnapshot(
   stdinJson: string,
   quotaFilePath: string,
   nowDate?: Date,
+  readPlan?: () => Promise<PlanTier | undefined>,
 ): Promise<number> {
   assertPathNotCredential(quotaFilePath);
   const decoded = Schema.decodeUnknownOption(ClaudeStatusLineJson)(stdinJson);
@@ -104,10 +182,11 @@ export async function recordClaudeStatusLineSnapshot(
 
   const data = decoded.value;
   const limits = data.rate_limits;
-  if (limits === undefined) return 0;
+  if (!limits || ![limits.five_hour, limits.seven_day].some(win => win && win.resets_at > 0)) return 0;
 
   const ts = formatUtcIso(nowDate ?? new Date());
-  const model = normalizeModelId(data.model?.id, "claude-sonnet-4-6");
+  const plan = await readPlan?.();
+  const model = normalizeModelId(data.model?.id);
   const cliVersion = normalizeCliVersion(data.version);
   const lines: Array<string> = [];
 
@@ -124,6 +203,7 @@ export async function recordClaudeStatusLineSnapshot(
           resets_at: unixSecondsToIsoUtc(win.resets_at),
           model,
           cli_version: cliVersion,
+          detected_plan_tier: plan,
         }),
       );
     }
@@ -148,19 +228,22 @@ const QUOTANERF_HOOK_MARKER = "quotanerf hook claude-statusline";
  */
 export async function installClaudeStatusLineHook(
   settingsFilePath: string,
+  saveOriginal?: (command: string | undefined) => Promise<void>,
 ): Promise<StatusLineInstallResult> {
   assertPathNotCredential(settingsFilePath);
   let rawText = "{}";
   try {
     rawText = await readFile(settingsFilePath, "utf8");
-  } catch {
-    rawText = "{}";
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
   }
 
   const rawMap = Schema.decodeUnknownOption(SettingsRecordJson)(rawText);
-  const baseObj = Option.isSome(rawMap) ? rawMap.value : {};
+  if (Option.isNone(rawMap)) throw new Error("Claude settings contain invalid JSON. Fix settings.json before installing the status line.");
+  const baseObj = rawMap.value;
   const parsedSettings = Schema.decodeUnknownOption(ClaudeSettings)(baseObj);
-  const existingCmd = Option.isSome(parsedSettings) ? parsedSettings.value.statusLine?.command : undefined;
+  if (Option.isNone(parsedSettings)) throw new Error("Cannot safely update the existing Claude status line.");
+  const existingCmd = parsedSettings.value.statusLine?.command;
   if (existingCmd !== undefined && existingCmd.includes(QUOTANERF_HOOK_MARKER)) {
     return { installed: true, previousCommand: undefined };
   }
@@ -173,10 +256,12 @@ export async function installClaudeStatusLineHook(
       : "npx --yes quotanerf hook claude-statusline";
 
   nextObj["statusLine"] = {
+    ...parsedSettings.value.statusLine,
     type: "command",
     command: wrappedCommand,
   };
 
+  await saveOriginal?.(existingCmd);
   await mkdir(path.dirname(settingsFilePath), { recursive: true });
   await writeFile(settingsFilePath, JSON.stringify(nextObj, null, 2) + "\n", "utf8");
   return { installed: true, previousCommand: existingCmd };
@@ -198,14 +283,15 @@ export async function removeClaudeStatusLineHook(
   if (Option.isNone(rawMap)) return false;
 
   const parsedSettings = Schema.decodeUnknownOption(ClaudeSettings)(rawMap.value);
-  const currentCmd = Option.isSome(parsedSettings) ? parsedSettings.value.statusLine?.command : undefined;
+  if (Option.isNone(parsedSettings)) return false;
+  const currentCmd = parsedSettings.value.statusLine?.command;
   if (currentCmd === undefined || !currentCmd.includes(QUOTANERF_HOOK_MARKER)) {
     return false;
   }
 
   const nextObj = { ...rawMap.value };
   if (originalCommand !== undefined && originalCommand.trim().length > 0) {
-    nextObj["statusLine"] = { type: "command", command: originalCommand };
+    nextObj["statusLine"] = { ...parsedSettings.value.statusLine, command: originalCommand };
   } else {
     delete nextObj["statusLine"];
   }
@@ -233,51 +319,45 @@ interface PendingMessageSnapshot {
   readonly outputTokens: number;
 }
 
-function collectClaudeBatchSnapshots(
-  text: string,
+function processClaudeLine(
+  line: string,
   filePath: string,
-): Map<string, PendingMessageSnapshot> {
-  const batchBest = new Map<string, PendingMessageSnapshot>();
-  let anonymousIndex = 0;
+  batchBest: Map<string, PendingMessageSnapshot>,
+  nextAnonymousIndex: () => number,
+): void {
+  const decoded = Schema.decodeUnknownOption(ClaudeProjectLineJson)(line);
+  if (Option.isNone(decoded)) return;
 
-  for (const rawLine of text.split("\n")) {
-    const line = rawLine.trim();
-    if (line.length === 0 || !line.includes("assistant") || !line.includes("usage")) continue;
-    const decoded = Schema.decodeUnknownOption(ClaudeProjectLineJson)(line);
-    if (Option.isNone(decoded)) continue;
-
-    const rec = decoded.value;
-    if (rec.type !== "assistant" || rec.message?.usage === undefined || rec.timestamp === undefined) {
-      continue;
-    }
-    const tsMs = Date.parse(rec.timestamp);
-    if (Number.isNaN(tsMs)) continue;
-
-    if (skipClaudeUsage(rec)) continue;
-    const usage = rec.message.usage;
-    const inputTokens = Math.max(0, Math.round(usage.input_tokens ?? 0));
-    const cachedTokens = Math.max(0, Math.round(usage.cache_read_input_tokens ?? 0));
-    const cacheWriteTokens = Math.max(0, Math.round(usage.cache_creation_input_tokens ?? 0));
-    const outputTokens = Math.max(0, Math.round(usage.output_tokens ?? 0));
-    if (inputTokens + cachedTokens + cacheWriteTokens + outputTokens <= 0) continue;
-
-    const msgId = claudeMessageKey(rec.message.id, rec.requestId) ?? `${filePath}#${anonymousIndex++}`;
-    const existing = batchBest.get(msgId);
-    if (existing === undefined || outputTokens >= existing.outputTokens) {
-      batchBest.set(msgId, {
-        messageId: msgId,
-        timestampMs: tsMs,
-        timestampIso: formatUtcIso(new Date(tsMs)),
-        model: normalizeModelId(rec.message.model, "claude-sonnet-4-6"),
-        cliVersion: normalizeCliVersion(rec.version),
-        inputTokens,
-        cachedTokens,
-        cacheWriteTokens,
-        outputTokens,
-      });
-    }
+  const rec = decoded.value;
+  if (rec.type !== "assistant" || rec.message?.usage === undefined || rec.timestamp === undefined) {
+    return;
   }
-  return batchBest;
+  const tsMs = Date.parse(rec.timestamp);
+  if (Number.isNaN(tsMs)) return;
+
+  if (skipClaudeUsage(rec)) return;
+  const usage = rec.message.usage;
+  const inputTokens = Math.max(0, Math.round(usage.input_tokens ?? 0));
+  const cachedTokens = Math.max(0, Math.round(usage.cache_read_input_tokens ?? 0));
+  const cacheWriteTokens = Math.max(0, Math.round(usage.cache_creation_input_tokens ?? 0));
+  const outputTokens = Math.max(0, Math.round(usage.output_tokens ?? 0));
+  if (inputTokens + cachedTokens + cacheWriteTokens + outputTokens <= 0) return;
+
+  const msgId = claudeMessageKey(rec.message.id, rec.requestId) ?? `${filePath}#${nextAnonymousIndex()}`;
+  const existing = batchBest.get(msgId);
+  if (existing === undefined || outputTokens >= existing.outputTokens) {
+    batchBest.set(msgId, {
+      messageId: msgId,
+      timestampMs: tsMs,
+      timestampIso: formatUtcIso(new Date(tsMs)),
+      model: normalizeModelId(rec.message.model),
+      cliVersion: normalizeCliVersion(rec.version),
+      inputTokens,
+      cachedTokens,
+      cacheWriteTokens,
+      outputTokens,
+    });
+  }
 }
 
 function applyClaudeWatermarks(
@@ -336,14 +416,25 @@ export async function scanClaudeLogs(options: ClaudeScanOptions): Promise<Provid
   const turns: Array<TokenTurnEvent> = [];
   let totalBytes = 0;
   const ignore = options.ignoreCursors === true;
+  const chunkBuffer = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
 
   for (const filePath of files) {
     const prev = ignore ? undefined : options.cursors.get(filePath);
-    const { text, bytesRead, nextOffset, fileSize } = await readAppendedBytes(filePath, prev?.offset ?? 0);
+    const batchBest = new Map<string, PendingMessageSnapshot>();
+    let anonymousIndex = 0;
+    const nextAnonymousIndex = () => anonymousIndex++;
+    const { bytesRead, nextOffset, fileSize } = await scanAppendedLines({
+      filePath,
+      previousOffset: prev?.offset ?? 0,
+      chunkBuffer,
+      shouldDecodeLine: isRelevantClaudeLineBytes,
+      onLine: (line) => {
+        processClaudeLine(line, filePath, batchBest, nextAnonymousIndex);
+      },
+    });
     if (bytesRead === 0) continue;
     totalBytes += bytesRead;
 
-    const batchBest = collectClaudeBatchSnapshots(text, filePath);
     applyClaudeWatermarks(batchBest, options.watermarks, ignore, turns);
 
     if (!ignore) {
@@ -355,7 +446,11 @@ export async function scanClaudeLogs(options: ClaudeScanOptions): Promise<Provid
     }
   }
 
-  const quotas = await readStoredQuotaFile("claude", options.quotaFilePath);
+  const quotas = await readStoredQuotaFile("claude", options.quotaFilePath, {
+    cursors: options.cursors,
+    ignoreCursors: ignore,
+    chunkBuffer,
+  });
   return {
     provider: "claude",
     turns,

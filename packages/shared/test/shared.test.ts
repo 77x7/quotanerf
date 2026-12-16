@@ -3,18 +3,18 @@ import { Effect } from "effect";
 import {
   buildPeakOffPeakHeatmap,
   buildVerbosityTrends,
-  canonicalCanaryMessage,
   classifyIncomingBurst,
   computeMatchedContributorDelta,
   decodeStrictTelemetryJson,
   detectNerfShift,
+  reporterWeights,
+  pairedChanges,
   estimateWindowValue,
   evaluateImpliedWindowUsd,
   filterMadOutliers,
   fitWeightedQuantileRegression,
   intervalsOverlap,
-  signCanaryMessage,
-  verifyCanarySignature,
+  serializeCanonicalTelemetryPayload,
   type QuotaObservation,
   type StoredBurst,
   type TelemetryPayload,
@@ -49,7 +49,6 @@ function makeStoredBurst(overrides?: Partial<StoredBurst>): StoredBurst {
   return {
     id: "burst-1",
     contributor_hash: "contrib-a",
-    is_canary: false,
     status: "accepted",
     received_at: "2026-12-15T14:26:00Z",
     ...base,
@@ -260,12 +259,13 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     expect(intervalsOverlap("2026-12-15T13:50:00Z", "2026-12-15T14:05:00Z", "2026-12-15T14:00:00Z", "2026-12-15T14:20:00Z")).toBe(true);
   });
 
-  it("filters >3x MAD outliers and confirms a canary-backed silent nerf", () => {
+  it("filters >3x MAD outliers and confirms a community-quorum silent nerf", () => {
     const baseline: Array<StoredBurst> = [];
     for (let i = 0; i < 30; i++) {
       baseline.push(
         makeStoredBurst({
           id: `base-${i}`,
+          received_at: "2026-12-10T14:26:00Z",
           contributor_hash: `dev-${i}`,
           delta_pct: 5.0,
           delta_input_tokens: 120_000,
@@ -275,10 +275,6 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
         }),
       );
     }
-    baseline.push(
-      makeStoredBurst({ id: "canary-base-1", contributor_hash: "canary", is_canary: true, delta_pct: 5.0 }),
-      makeStoredBurst({ id: "canary-base-2", contributor_hash: "canary", is_canary: true, delta_pct: 5.0 }),
-    );
 
     // Add one bogus extreme outlier to test MAD filter
     const withOutlier = [
@@ -288,7 +284,7 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     const madRes = filterMadOutliers(withOutlier, "codex");
     expect(madRes.outliers.map((o) => o.id)).toContain("troll");
 
-    // Recent 6h: 35% silent nerf (delta_pct rises from 5% -> 7.7%) confirmed by 2 canary runs & 28 devs
+    // Recent 6h: 35% silent nerf (delta_pct rises from 5% -> 7.7%) across 28 devs
     const recent: Array<StoredBurst> = [];
     for (let i = 0; i < 28; i++) {
       recent.push(
@@ -303,10 +299,6 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
         }),
       );
     }
-    recent.push(
-      makeStoredBurst({ id: "canary-rec-1", contributor_hash: "canary", is_canary: true, delta_pct: 7.7 }),
-      makeStoredBurst({ id: "canary-rec-2", contributor_hash: "canary", is_canary: true, delta_pct: 7.8 }),
-    );
 
     const matched = computeMatchedContributorDelta(baseline, recent, "codex");
     expect(matched.matchedCount).toBeGreaterThanOrEqual(28);
@@ -322,11 +314,29 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
       nowIso: "2026-12-15T15:00:00Z",
     });
     expect(alert).not.toBeNull();
-    expect(alert?.severity).toBe("canary_confirmed");
+    expect(alert?.severity).toBe("community_quorum");
     expect(alert?.shifted_contributors).toBeGreaterThanOrEqual(25);
   });
 
-  it("builds peak/off-peak heatmap and verbosity trends, and verifies HMAC signatures", async () => {
+  it("counts accepted reporters immediately with one comparable vote per installation", () => {
+    const now = "2026-12-15T15:00:00Z";
+    const receipt = (days: number) => makeStoredBurst({
+      id: String(days), contributor_hash: "one", received_at: new Date(Date.parse(now) - days * 86400000).toISOString(),
+    });
+    const weights = (days: number[]) => reporterWeights(days.map(receipt), now);
+    expect(weights([0]).get("one")).toBe(1);
+    const trusted = weights([0, 1]);
+    expect(trusted.get("one")).toBe(1);
+    const current = {...receipt(0), delta_pct: receipt(1).delta_pct * 2};
+    const paired = pairedChanges([receipt(1)], [
+      current, current, {...current, model:"other"}, {...current, contributor_hash:"new"},
+    ], trusted);
+    expect(paired).toMatchObject({total:1, shifted:1, influence:1, matchedDeltaPct:-50});
+    expect(paired.recentRows).toHaveLength(2);
+    expect(pairedChanges([], [current], trusted).shifted).toBe(0);
+  });
+
+  it("builds peak/off-peak heatmap and verbosity trends, and serializes canonical payloads", async () => {
     const bursts: Array<StoredBurst> = [
       // Tuesday 15:00 UTC (peak): lower implied value (higher delta_pct)
       makeStoredBurst({ id: "p1", bucket_utc: "2026-12-15T15:00:00Z", delta_pct: 8.0 }),
@@ -350,24 +360,9 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
       delta_cache_write_tokens: 18_500,
       ...makePayload(),
     };
-    const msgA = canonicalCanaryMessage(
-      "2026-12-15T15:00:00Z",
-      "0123456789abcdef0123456789abcdef",
-      "deterministic-ts-refactor-v1",
-      "cold",
-      payloadWithCacheWrite,
+    expect(serializeCanonicalTelemetryPayload(payloadWithCacheWrite)).toBe(
+      serializeCanonicalTelemetryPayload(reorderedPayload),
     );
-    const msgB = canonicalCanaryMessage(
-      "2026-12-15T15:00:00Z",
-      "0123456789abcdef0123456789abcdef",
-      "deterministic-ts-refactor-v1",
-      "cold",
-      reorderedPayload,
-    );
-    expect(msgA).toBe(msgB);
-    const sig = await signCanaryMessage("test-secret", msgA);
-    expect(await verifyCanarySignature("test-secret", msgB, sig)).toBe(true);
-    expect(await verifyCanarySignature("wrong-secret", msgA, sig)).toBe(false);
 
     // Non-canonical bucket_utc that disagrees with end_ts hour must be rejected.
     const mismatchedBucket = classifyIncomingBurst(

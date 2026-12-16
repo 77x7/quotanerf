@@ -3,7 +3,6 @@ export * from "./config.ts";
 export * from "./burst-builder.ts";
 export * from "./scheduler.ts";
 export * from "./client.ts";
-export * from "./canary.ts";
 export * from "./scanner.ts";
 export * from "./commands.ts";
 export * from "./parsers/types.ts";
