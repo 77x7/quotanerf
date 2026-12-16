@@ -6,14 +6,11 @@ import { afterEach, describe, expect, it } from "@effect/vitest";
 import { Effect, Layer, Option, Schema } from "effect";
 import {
   canonicalCanaryMessage,
-  ContributorProfileResponse,
   DashboardSummaryResponse,
   GitHubDevicePollResponse,
   GitHubDeviceStartResponse,
   HeatmapResponse,
   IngestResponse,
-  InviteCreateResponse,
-  InviteRedeemResponse,
   MethodologyResponse,
   signCanaryMessage,
   SnapshotMetadata,
@@ -146,7 +143,6 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       const secretsLayer = Layer.succeed(ApiSecrets, {
         githubTokenSalt: "unit-test-salt",
         canarySigningSecret: "unit-test-canary-secret",
-        adminApiSecret: "unit-test-admin-secret-1234",
         minGitHubAccountAgeDays: 30,
       });
       const appLayer = Layer.mergeAll(
@@ -418,127 +414,6 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       const forgedJson = await decodeResponse(forgedBucketRes, IngestResponse);
       expect(forgedJson.accepted).toBe(0);
       expect(forgedJson.excluded).toBe(1);
-
-      // One-time trusted contributor invite lifecycle (mint -> redeem -> atomic single-use burn)
-      const unauthMint = await call(
-        new Request("http://local/api/v1/admin/invites", { method: "POST", body: "{}" }),
-      );
-      expect(unauthMint.status).toBe(401);
-
-      const badAdminMint = await call(
-        new Request("http://local/api/v1/admin/invites", {
-          method: "POST",
-          headers: { authorization: "Bearer wrong-admin-secret" },
-          body: "{}",
-        }),
-      );
-      expect(badAdminMint.status).toBe(403);
-
-      const mint1 = await call(
-        new Request("http://local/api/v1/admin/invites", {
-          method: "POST",
-          headers: { authorization: "Bearer unit-test-admin-secret-1234" },
-          body: JSON.stringify({ expires_in_hours: 24 }),
-        }),
-      );
-      expect(mint1.status).toBe(200);
-      const invite1 = await decodeResponse(mint1, InviteCreateResponse);
-      expect(invite1.invite_code).toMatch(/^qn_inv_[a-f0-9]{48}$/);
-
-      // Plaintext invite code is never persisted in SQLite
-      const inviteRows = sqlite.db.prepare("SELECT * FROM trust_invites").all();
-      expect(JSON.stringify(inviteRows)).not.toContain(invite1.invite_code);
-
-      // Contributor starts in community tier
-      const meBefore = await call(
-        new Request("http://local/api/v1/auth/me", {
-          headers: { authorization: "Bearer " + token },
-        }),
-      );
-      expect((await decodeResponse(meBefore, ContributorProfileResponse)).trust_tier).toBe("community");
-
-      // A failed promotion must leave the same invite available for retry.
-      sqlite.db.exec(`CREATE TRIGGER reject_promotion BEFORE UPDATE OF trust_tier ON contributors
-        BEGIN SELECT RAISE(ABORT, 'promotion failed'); END`);
-      const failed = await call(
-        new Request("http://local/api/v1/auth/invite/redeem", {
-          method: "POST",
-          headers: { authorization: "Bearer " + token },
-          body: JSON.stringify({ invite_code: invite1.invite_code }),
-        }),
-      );
-      expect(failed.status).toBe(500);
-      sqlite.db.exec("DROP TRIGGER reject_promotion");
-      expect(sqlite.db.prepare("SELECT redeemed_at FROM trust_invites").get()?.redeemed_at).toBeNull();
-
-      // Redeem invite1 -> promoted to trusted
-      const redeem1 = await call(
-        new Request("http://local/api/v1/auth/invite/redeem", {
-          method: "POST",
-          headers: { authorization: "Bearer " + token },
-          body: JSON.stringify({ invite_code: invite1.invite_code }),
-        }),
-      );
-      expect(redeem1.status).toBe(200);
-      expect(await decodeResponse(redeem1, InviteRedeemResponse)).toEqual({
-        status: "trusted",
-        trust_tier: "trusted",
-      });
-
-      const meAfter = await call(
-        new Request("http://local/api/v1/auth/me", {
-          headers: { authorization: "Bearer " + token },
-        }),
-      );
-      expect((await decodeResponse(meAfter, ContributorProfileResponse)).trust_tier).toBe("trusted");
-
-      // Authorize a second distinct GitHub user (userId 99002) and verify single-use burn rejects reuse of invite1
-      ghState.userId = 99002;
-      const otherUserRes = await call(
-        new Request("http://local/api/v1/auth/github/poll", {
-          method: "POST",
-          body: JSON.stringify({ device_code: startJson.device_code }),
-        }),
-      );
-      const otherToken = (await decodeResponse(otherUserRes, GitHubDevicePollResponse)).contributor_token ?? "";
-
-      const replayInvite1 = await call(
-        new Request("http://local/api/v1/auth/invite/redeem", {
-          method: "POST",
-          headers: { authorization: "Bearer " + otherToken },
-          body: JSON.stringify({ invite_code: invite1.invite_code }),
-        }),
-      );
-      expect(replayInvite1.status).toBe(403);
-
-      // Already-trusted contributor attempting to redeem invite2 must NOT burn invite2 for another user
-      const mint2 = await call(
-        new Request("http://local/api/v1/admin/invites", {
-          method: "POST",
-          headers: { authorization: "Bearer unit-test-admin-secret-1234" },
-          body: "{}",
-        }),
-      );
-      const invite2 = await decodeResponse(mint2, InviteCreateResponse);
-      const alreadyTrustedRedeem = await call(
-        new Request("http://local/api/v1/auth/invite/redeem", {
-          method: "POST",
-          headers: { authorization: "Bearer " + token },
-          body: JSON.stringify({ invite_code: invite2.invite_code }),
-        }),
-      );
-      expect(alreadyTrustedRedeem.status).toBe(200);
-      expect((await decodeResponse(alreadyTrustedRedeem, InviteRedeemResponse)).status).toBe("already_trusted");
-
-      const otherUserRedeem2 = await call(
-        new Request("http://local/api/v1/auth/invite/redeem", {
-          method: "POST",
-          headers: { authorization: "Bearer " + otherToken },
-          body: JSON.stringify({ invite_code: invite2.invite_code }),
-        }),
-      );
-      expect(otherUserRedeem2.status).toBe(200);
-      expect((await decodeResponse(otherUserRedeem2, InviteRedeemResponse)).status).toBe("trusted");
 
       // 7. Verify HTTP 308 redirect preservation across a real local redirect server
       const targetServer = createServer(async (req, res) => {

@@ -8,7 +8,6 @@ import {
   GitHubDevicePollResponse,
   GitHubDeviceStartResponse,
   IngestResponse,
-  InviteRedeemResponse,
   MAX_INGEST_BATCH_SIZE,
   type IngestBurstOutcome,
   type TelemetryPayload,
@@ -36,7 +35,6 @@ const SentLogJson = Schema.fromJsonString(SentLogEntry);
 const DeviceStartJson = Schema.fromJsonString(GitHubDeviceStartResponse);
 const DevicePollJson = Schema.fromJsonString(GitHubDevicePollResponse);
 const IngestResponseJson = Schema.fromJsonString(IngestResponse);
-const InviteRedeemJson = Schema.fromJsonString(InviteRedeemResponse);
 
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "");
@@ -171,25 +169,6 @@ export function pollGitHubDeviceFlow(
     postOp: "auth.poll",
     readOp: "auth.poll.read",
     decodeOp: "auth.poll.decode",
-  }).pipe(Effect.map((r) => r.data));
-}
-
-/**
- * Redeem a one-time trusted-contributor invite code using the local contributor token.
- */
-export function redeemTrustInvite(params: {
-  readonly apiBaseUrl: string;
-  readonly contributorToken: string;
-  readonly inviteCode: string;
-}): Effect.Effect<InviteRedeemResponse, ApiClientError> {
-  return postJsonDecoded({
-    url: `${normalizeBaseUrl(params.apiBaseUrl)}/api/v1/auth/invite/redeem`,
-    bodyJson: JSON.stringify({ invite_code: params.inviteCode.trim() }),
-    headers: { authorization: `Bearer ${params.contributorToken}` },
-    codec: InviteRedeemJson,
-    postOp: "invite.redeem",
-    readOp: "invite.redeem.read",
-    decodeOp: "invite.redeem.decode",
   }).pipe(Effect.map((r) => r.data));
 }
 

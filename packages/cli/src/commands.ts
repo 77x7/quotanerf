@@ -20,7 +20,6 @@ import { runCanaryBenchmark } from "./canary.ts";
 import {
   pollGitHubDeviceFlow,
   readSentLog,
-  redeemTrustInvite,
   startGitHubDeviceFlow,
   uploadBursts,
   uploadCanarySubmission,
@@ -32,7 +31,6 @@ import {
   writeConfig,
   writeContributorToken,
 } from "./config.ts";
-import { recordAntigravityStatusLineSnapshot } from "./parsers/antigravity.ts";
 import {
   installClaudeStatusLineHook,
   recordClaudeStatusLineSnapshot,
@@ -171,66 +169,35 @@ async function runStatsCommand(
   );
 }
 
-interface InitCommandOptions {
-  readonly noInput: boolean;
-  readonly installClaudeHook: boolean;
-  readonly installScheduler: boolean;
-  readonly share: boolean;
-  readonly invite?: string | undefined;
-  readonly token?: string | undefined;
-  readonly apiUrl?: string | undefined;
-}
-
-interface ClaudeHookSetupResult {
-  readonly configured: boolean;
-  readonly originalCommand: string | undefined;
-}
-
-async function maybeInstallClaudeHook(
-  paths: CliPaths,
-  io: CliIo,
-  claudeDetected: boolean,
-  autoInstall: boolean,
-  noInput: boolean,
-  existingOriginal: string | undefined,
-): Promise<ClaudeHookSetupResult> {
-  let shouldInstall = autoInstall;
-  if (!shouldInstall && claudeDetected && !noInput && io.isTty) {
-    const answer = await prompts.confirm({
-      message: "Add QuotaNerf statusLine wrapper to ~/.claude/settings.json (preserves existing statusLine)?",
-      initialValue: true,
-    });
-    shouldInstall = answer === true;
-  }
-  if (!shouldInstall) {
-    return { configured: false, originalCommand: existingOriginal };
-  }
-  const res = await installClaudeStatusLineHook(paths.claudeSettingsFile);
-  return {
-    configured: res.installed,
-    originalCommand: existingOriginal ?? res.previousCommand,
-  };
-}
-
 async function runInitCommand(
   paths: CliPaths,
   io: CliIo,
-  options: InitCommandOptions,
+  options: { readonly noInput: boolean; readonly installClaudeHook: boolean; readonly installScheduler: boolean; readonly apiUrl?: string | undefined },
 ): Promise<void> {
   const existing = await readConfig(paths);
   const detected = await detectInstalledClis(paths);
   const nextApiUrl = options.apiUrl ?? existing.api_base_url;
-  const shouldShare = options.share || options.invite !== undefined;
+
+  let claudeOriginal = existing.claude_original_statusline;
+  let claudeHookConfigured = false;
   const claudeDetected = detected.some((d) => d.provider === "claude" && d.installed);
 
-  const hookSetup = await maybeInstallClaudeHook(
-    paths,
-    io,
-    claudeDetected,
-    options.installClaudeHook || (claudeDetected && shouldShare),
-    options.noInput,
-    existing.claude_original_statusline,
-  );
+  let shouldInstallHook = options.installClaudeHook;
+  if (!shouldInstallHook && claudeDetected && !options.noInput && io.isTty) {
+    const answer = await prompts.confirm({
+      message: "Add QuotaNerf statusLine wrapper to ~/.claude/settings.json (preserves existing statusLine)?",
+      initialValue: true,
+    });
+    shouldInstallHook = answer === true;
+  }
+
+  if (shouldInstallHook) {
+    const res = await installClaudeStatusLineHook(paths.claudeSettingsFile);
+    claudeHookConfigured = res.installed;
+    if (res.previousCommand !== undefined && claudeOriginal === undefined) {
+      claudeOriginal = res.previousCommand;
+    }
+  }
 
   let schedulerInstalled = existing.scheduler_installed;
   if (options.installScheduler) {
@@ -239,11 +206,11 @@ async function runInitCommand(
   }
 
   const nextConfig =
-    hookSetup.originalCommand !== undefined
+    claudeOriginal !== undefined
       ? {
           ...existing,
           api_base_url: nextApiUrl,
-          claude_original_statusline: hookSetup.originalCommand,
+          claude_original_statusline: claudeOriginal,
           scheduler_installed: schedulerInstalled,
         }
       : {
@@ -254,28 +221,14 @@ async function runInitCommand(
 
   await writeConfig(paths, nextConfig);
 
-  io.stdout(
-    shouldShare
-      ? "QuotaNerf initialized (setting up anonymized sharing next)..."
-      : "QuotaNerf initialized in local-only mode (no telemetry is uploaded until you run `quotanerf share enable`).",
-  );
+  io.stdout("QuotaNerf initialized in local-only mode (no telemetry is uploaded until you run `quotanerf share enable`).");
   io.stdout(`Config: ${paths.configFile}`);
   for (const cliInfo of detected) {
     const status = cliInfo.installed ? `found (${cliInfo.version ?? "installed"})` : "not found";
     io.stdout(`  ${cliInfo.provider.padEnd(12)} ${status}`);
   }
-  if (hookSetup.configured) {
+  if (claudeHookConfigured) {
     io.stdout("  claude hook  statusLine wrapper configured in ~/.claude/settings.json");
-  }
-  if (shouldShare) {
-    await runShareCommand(paths, io, "enable", {
-      noInput: options.noInput,
-      apiUrl: nextApiUrl,
-      token: options.token,
-      invite: options.invite,
-      skipScheduler: false,
-    });
-    return;
   }
   io.stdout("\nNext steps:");
   io.stdout("  quotanerf stats        View your local burn rate and implied $/window");
@@ -367,7 +320,6 @@ interface ShareCommandOptions {
   readonly noInput: boolean;
   readonly apiUrl?: string | undefined;
   readonly token?: string | undefined;
-  readonly invite?: string | undefined;
   readonly tier?: string | undefined;
   readonly provider?: string | undefined;
   readonly skipScheduler?: boolean | undefined;
@@ -472,32 +424,8 @@ async function runShareCommand(
     return;
   }
 
-  if (action === "redeem") {
-    const inviteCode = options.invite?.trim();
-    if (inviteCode === undefined || inviteCode.length === 0) {
-      io.stderr("Usage: quotanerf share redeem <invite_code>");
-      process.exitCode = 2;
-      return;
-    }
-    const existingToken = options.token ?? (await readContributorToken(paths));
-    if (existingToken === null) {
-      io.stderr("No contributor token stored. Run `quotanerf share enable --invite <code>`.");
-      process.exitCode = 1;
-      return;
-    }
-    const redeemed = await Effect.runPromise(
-      redeemTrustInvite({ apiBaseUrl, contributorToken: existingToken, inviteCode }),
-    );
-    io.stdout(
-      redeemed.status === "already_trusted"
-        ? "Contributor is already in the trusted tier."
-        : "Invite code redeemed. Contributor promoted to trusted tier.",
-    );
-    return;
-  }
-
   if (action !== "enable") {
-    io.stderr("Unknown share action. Use: quotanerf share enable | disable | status | redeem <code>");
+    io.stderr("Unknown share action. Use: quotanerf share enable | disable | status");
     process.exitCode = 2;
     return;
   }
@@ -524,21 +452,6 @@ async function runShareCommand(
     plan_tiers: nextTiers,
     scheduler_installed: schedulerInstalled,
   });
-
-  if (options.invite !== undefined && options.invite.trim().length > 0) {
-    const redeemed = await Effect.runPromise(
-      redeemTrustInvite({
-        apiBaseUrl,
-        contributorToken: token,
-        inviteCode: options.invite.trim(),
-      }),
-    );
-    io.stdout(
-      redeemed.status === "already_trusted"
-        ? "Contributor is already in the trusted tier."
-        : "One-time invite code redeemed: contributor promoted to trusted tier.",
-    );
-  }
 
   io.stdout("Community sharing enabled. Scheduled 15-minute sync is ready (0 MB idle RAM).");
   io.stdout("Inspect uploads anytime with `quotanerf log`, or pause with `quotanerf share disable`.");
@@ -624,9 +537,6 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
       "no-input": { type: "boolean", description: "Disable interactive prompts" },
       "claude-hook": { type: "boolean", description: "Install Claude Code statusLine wrapper" },
       scheduler: { type: "boolean", description: "Install 15-minute OS scheduled sync task" },
-      share: { type: "boolean", description: "Enable anonymous community sharing in one step" },
-      invite: { type: "string", description: "One-time trusted contributor invite code (implies --share)" },
-      token: { type: "string", description: "Use an existing contributor token when --share is set" },
       "api-url": { type: "string", description: "Override QuotaNerf API base URL" },
     },
     run: async (ctx) => {
@@ -634,9 +544,6 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
         noInput: ctx.values["no-input"] === true,
         installClaudeHook: ctx.values["claude-hook"] === true,
         installScheduler: ctx.values.scheduler === true,
-        share: ctx.values.share === true,
-        invite: ctx.values.invite,
-        token: ctx.values.token,
         apiUrl: ctx.values["api-url"],
       });
     },
@@ -687,26 +594,22 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
 
   const shareCommand = define({
     name: "share",
-    description: "Manage opt-in anonymous community sharing (enable | disable | status | redeem)",
+    description: "Manage opt-in anonymous community sharing (enable | disable | status)",
     args: {
       "no-input": { type: "boolean", description: "Disable interactive prompts" },
       "api-url": { type: "string", description: "Override API base URL" },
       token: { type: "string", description: "Use an existing contributor token" },
-      invite: { type: "string", description: "One-time trusted contributor invite code" },
       provider: { type: "string", description: "Provider to assign plan tier" },
       tier: { type: "string", description: "Plan tier enum for --provider" },
       "skip-scheduler": { type: "boolean", description: "Do not install OS scheduled task" },
     },
     run: async (ctx) => {
       // gunshi includes the subcommand token at positionals[0].
-      const offset = ctx.positionals[0] === "share" ? 1 : 0;
-      const action = ctx.positionals[offset] ?? "status";
-      const positionalInvite = action === "redeem" ? ctx.positionals[offset + 1] : undefined;
+      const action = (ctx.positionals[0] === "share" ? ctx.positionals[1] : ctx.positionals[0]) ?? "status";
       await runShareCommand(paths, io, action, {
         noInput: ctx.values["no-input"] === true,
         apiUrl: ctx.values["api-url"],
         token: ctx.values.token,
-        invite: ctx.values.invite ?? positionalInvite,
         provider: ctx.values.provider,
         tier: ctx.values.tier,
         skipScheduler: ctx.values["skip-scheduler"] === true,
@@ -740,24 +643,19 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
 
   const hookCommand = define({
     name: "hook",
-    description: "Internal statusLine stdin hook for Claude Code and Antigravity CLI",
+    description: "Internal statusLine stdin hook for Claude Code",
     args: {
       chain: { type: "string", description: "Existing statusLine command to forward stdin to" },
     },
     run: async (ctx) => {
       const target =
         (ctx.positionals[0] === "hook" ? ctx.positionals[1] : ctx.positionals[0]) ?? "claude-statusline";
-      if (target === "claude-statusline") {
-        await runClaudeHookCommand(paths, io, ctx.values.chain);
+      if (target !== "claude-statusline") {
+        io.stderr(`Unknown hook target: ${target}`);
+        process.exitCode = 2;
         return;
       }
-      if (target === "agy-statusline") {
-        const stdinText = await io.readStdin();
-        await recordAntigravityStatusLineSnapshot(stdinText, paths.antigravityQuotaFile);
-        return;
-      }
-      io.stderr(`Unknown hook target: ${target}`);
-      process.exitCode = 2;
+      await runClaudeHookCommand(paths, io, ctx.values.chain);
     },
   });
 

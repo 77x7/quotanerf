@@ -93,18 +93,14 @@ export async function signCanaryMessage(
   return bytesToHex(new Uint8Array(sig));
 }
 
-export function timingSafeEqualHex(expectedHex: string, actualHex: string): boolean {
-  const expectedBytes = hexToBytes(expectedHex.toLowerCase());
-  const actualBytes = hexToBytes(actualHex.toLowerCase());
-  if (expectedBytes === null || actualBytes === null) return false;
-  return constantTimeEqual(expectedBytes, actualBytes);
-}
-
 export async function verifyCanarySignature(
   secret: string,
   message: string,
   signatureHex: string,
 ): Promise<boolean> {
   const expectedHex = await signCanaryMessage(secret, message);
-  return timingSafeEqualHex(expectedHex, signatureHex);
+  const expectedBytes = hexToBytes(expectedHex);
+  const actualBytes = hexToBytes(signatureHex.toLowerCase());
+  if (expectedBytes === null || actualBytes === null) return false;
+  return constantTimeEqual(expectedBytes, actualBytes);
 }

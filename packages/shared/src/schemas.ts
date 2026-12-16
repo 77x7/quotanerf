@@ -75,10 +75,6 @@ export const CACHE_STATES = ["cold", "warm"] as const;
 export const CacheState = Schema.Literals(CACHE_STATES);
 export type CacheState = typeof CacheState.Type;
 
-export const TRUST_TIERS = ["community", "trusted"] as const;
-export const TrustTier = Schema.Literals(TRUST_TIERS);
-export type TrustTier = typeof TrustTier.Type;
-
 const ModelId = Schema.String.check(
   Schema.isPattern(/^[a-z0-9][a-z0-9._-]{1,63}$/),
 );
@@ -162,7 +158,6 @@ export const StoredBurst = Schema.Struct({
   id: Schema.NonEmptyString,
   contributor_hash: Schema.NonEmptyString,
   is_canary: Schema.Boolean,
-  trust_tier: Schema.optionalKey(TrustTier),
   status: BurstStatus,
   received_at: IsoUtcTimestamp,
   delta_cache_write_tokens: NonNegTokenCount,
@@ -435,34 +430,6 @@ export function decodeStrictCanaryJson(
 ): Effect.Effect<CanarySubmission, TelemetryValidationError> {
   return decodeStrictJson(StrictCanaryJson, jsonText);
 }
-
-export const InviteCreateRequest = Schema.Struct({
-  expires_in_hours: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 720 }))),
-});
-export interface InviteCreateRequest extends Schema.Schema.Type<typeof InviteCreateRequest> {}
-
-export const InviteCreateResponse = Schema.Struct({
-  invite_code: Schema.String.check(Schema.isPattern(/^qn_inv_[a-f0-9]{48}$/)),
-  expires_at: IsoUtcTimestamp,
-});
-export interface InviteCreateResponse extends Schema.Schema.Type<typeof InviteCreateResponse> {}
-
-export const InviteRedeemRequest = Schema.Struct({
-  invite_code: Schema.String.check(Schema.isPattern(/^qn_inv_[a-f0-9]{48}$/)),
-});
-export interface InviteRedeemRequest extends Schema.Schema.Type<typeof InviteRedeemRequest> {}
-
-export const InviteRedeemResponse = Schema.Struct({
-  status: Schema.Literals(["trusted", "already_trusted"]),
-  trust_tier: TrustTier,
-});
-export interface InviteRedeemResponse extends Schema.Schema.Type<typeof InviteRedeemResponse> {}
-
-export const ContributorProfileResponse = Schema.Struct({
-  trust_tier: TrustTier,
-});
-export interface ContributorProfileResponse
-  extends Schema.Schema.Type<typeof ContributorProfileResponse> {}
 
 export function getPlanTiersForProvider(provider: Provider): ReadonlyArray<PlanTierMeta> {
   return PLAN_TIER_CATALOG.filter((entry) => entry.provider === provider);

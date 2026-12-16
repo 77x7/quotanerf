@@ -43,9 +43,6 @@ export const FileCursor = Schema.Struct({
   last_total_cached: Schema.optionalKey(Schema.Int),
   last_total_output: Schema.optionalKey(Schema.Int),
   last_total_reasoning: Schema.optionalKey(Schema.Int),
-  session_id: Schema.optionalKey(Schema.String),
-  in_inherited_prefix: Schema.optionalKey(Schema.Boolean),
-  last_event_ts_ms: Schema.optionalKey(Schema.Finite),
 });
 export interface FileCursor extends Schema.Schema.Type<typeof FileCursor> {}
 

@@ -23,10 +23,10 @@ const ClaudeUsage = Schema.Struct({
 });
 
 const ClaudeProjectLine = Schema.Struct({
+  requestId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   type: Schema.optionalKey(Schema.String),
   timestamp: Schema.optionalKey(Schema.String),
   version: Schema.optionalKey(Schema.String),
-  requestId: Schema.optionalKey(Schema.String),
   message: Schema.optionalKey(
     Schema.Struct({
       id: Schema.optionalKey(Schema.String),
@@ -67,6 +67,23 @@ const ClaudeSettings = Schema.Struct({
     }),
   ),
 });
+
+function claudeMessageKey(messageId: string | undefined, requestId: string | null | undefined) {
+  if (!messageId) return undefined;
+  const request = requestId?.trim();
+  return request ? messageId + ":" + request : messageId;
+}
+
+function skipClaudeUsage(rec: typeof ClaudeProjectLine.Type) {
+  const message = rec.message;
+  const usage = message?.usage;
+  // Vertex requests are billed outside Claude subscriptions.
+  if (message?.id?.includes("_vrtx_") || rec.requestId?.includes("_vrtx_") ||
+      /^claude-.*@\d{8}$/.test(message?.model ?? "")) return true;
+  return message?.stop_reason === null && (usage?.input_tokens ?? 0) > 0 &&
+    usage?.output_tokens === 0 && usage.cache_read_input_tokens === undefined &&
+    usage.cache_creation_input_tokens === undefined;
+}
 
 const ClaudeProjectLineJson = Schema.fromJsonString(ClaudeProjectLine);
 const ClaudeStatusLineJson = Schema.fromJsonString(ClaudeStatusLineInput);
@@ -198,7 +215,6 @@ export async function removeClaudeStatusLineHook(
 
 export interface ClaudeScanOptions {
   readonly projectsDir: string;
-  readonly projectsDirs?: ReadonlyArray<string> | undefined;
   readonly quotaFilePath: string;
   readonly cursors: Map<string, FileCursor>;
   readonly watermarks: Map<string, ClaudeMessageWatermark>;
@@ -215,44 +231,6 @@ interface PendingMessageSnapshot {
   readonly cachedTokens: number;
   readonly cacheWriteTokens: number;
   readonly outputTokens: number;
-}
-
-function isNonSubscriptionClaudeEntry(rec: typeof ClaudeProjectLine.Type): boolean {
-  const msgId = rec.message?.id ?? "";
-  const reqId = rec.requestId ?? "";
-  const model = rec.message?.model ?? "";
-  // Vertex AI API entries use _vrtx_ IDs or claude-*@YYYYMMDD model suffixes and do not consume subscription quota.
-  if (msgId.includes("_vrtx_") || reqId.includes("_vrtx_")) return true;
-  if (model.startsWith("claude-") && model.includes("@")) return true;
-  return false;
-}
-
-function isIncompleteProxyEstimate(
-  rec: typeof ClaudeProjectLine.Type,
-  inputTokens: number,
-  outputTokens: number,
-): boolean {
-  const usage = rec.message?.usage;
-  return (
-    rec.message?.stop_reason === null &&
-    inputTokens > 0 &&
-    outputTokens === 0 &&
-    usage?.cache_read_input_tokens === undefined &&
-    usage?.cache_creation_input_tokens === undefined
-  );
-}
-
-function resolveClaudeDedupKey(
-  rec: typeof ClaudeProjectLine.Type,
-  filePath: string,
-  anonymousIndex: number,
-): string {
-  const baseId = rec.message?.id;
-  if (baseId === undefined || baseId.trim().length === 0) {
-    return `${filePath}#${anonymousIndex}`;
-  }
-  const reqId = rec.requestId?.trim();
-  return reqId !== undefined && reqId.length > 0 ? `${baseId}:${reqId}` : baseId;
 }
 
 function collectClaudeBatchSnapshots(
@@ -272,23 +250,22 @@ function collectClaudeBatchSnapshots(
     if (rec.type !== "assistant" || rec.message?.usage === undefined || rec.timestamp === undefined) {
       continue;
     }
-    if (isNonSubscriptionClaudeEntry(rec)) continue;
     const tsMs = Date.parse(rec.timestamp);
     if (Number.isNaN(tsMs)) continue;
 
+    if (skipClaudeUsage(rec)) continue;
     const usage = rec.message.usage;
     const inputTokens = Math.max(0, Math.round(usage.input_tokens ?? 0));
     const cachedTokens = Math.max(0, Math.round(usage.cache_read_input_tokens ?? 0));
     const cacheWriteTokens = Math.max(0, Math.round(usage.cache_creation_input_tokens ?? 0));
     const outputTokens = Math.max(0, Math.round(usage.output_tokens ?? 0));
     if (inputTokens + cachedTokens + cacheWriteTokens + outputTokens <= 0) continue;
-    if (isIncompleteProxyEstimate(rec, inputTokens, outputTokens)) continue;
 
-    const dedupKey = resolveClaudeDedupKey(rec, filePath, anonymousIndex++);
-    const existing = batchBest.get(dedupKey);
+    const msgId = claudeMessageKey(rec.message.id, rec.requestId) ?? `${filePath}#${anonymousIndex++}`;
+    const existing = batchBest.get(msgId);
     if (existing === undefined || outputTokens >= existing.outputTokens) {
-      batchBest.set(dedupKey, {
-        messageId: dedupKey,
+      batchBest.set(msgId, {
+        messageId: msgId,
         timestampMs: tsMs,
         timestampIso: formatUtcIso(new Date(tsMs)),
         model: normalizeModelId(rec.message.model, "claude-sonnet-4-6"),
@@ -346,16 +323,15 @@ function applyClaudeWatermarks(
 }
 
 /**
- * Scan Claude Code project JSONL logs across all auto-discovered roots
- * (CLAUDE_CONFIG_DIR or ~/.config/claude/projects, ~/.claude/projects, and claude-swap slots),
- * deduplicating streaming snapshots by (message.id, requestId) and filtering Vertex AI API calls.
+ * Scan Claude Code project JSONL logs incrementally, deduplicating streaming
+ * assistant snapshots sharing the same message.id (keeping the highest output_tokens
+ * record per message.id so no turn is double-counted).
  */
 export async function scanClaudeLogs(options: ClaudeScanOptions): Promise<ProviderScanResult> {
-  const roots = options.projectsDirs ?? [options.projectsDir];
-  const fileLists = await Promise.all(
-    roots.map((dir) => walkMatchingFiles(dir, (_full, name) => name.endsWith(".jsonl"))),
+  const files = await walkMatchingFiles(
+    options.projectsDir,
+    (_full, name) => name.endsWith(".jsonl"),
   );
-  const files = [...new Set(fileLists.flat())].sort();
 
   const turns: Array<TokenTurnEvent> = [];
   let totalBytes = 0;

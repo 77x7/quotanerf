@@ -1,6 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { appendFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
+import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
@@ -10,9 +9,7 @@ import {
   assertPathNotCredential,
   buildSchedulerArtifacts,
   buildSettledBursts,
-  decodeAgyGenMetadataProto,
   installClaudeStatusLineHook,
-  isSupportedAgyVersion,
   parseAgyUsageOutput,
   readState,
   recordClaudeStatusLineSnapshot,
@@ -79,6 +76,47 @@ describe("Privacy guardrails", () => {
     expect(() => assertPathNotCredential("/home/dev/.claude.json")).toThrow(/Privacy violation/);
     expect(() => assertPathNotCredential("/home/dev/.gemini/antigravity-cli/antigravity-oauth-token")).toThrow(/Privacy violation/);
     expect(() => assertPathNotCredential("/home/dev/.codex/sessions/2026/12/15/rollout-abc.jsonl")).not.toThrow();
+  });
+});
+
+describe("Subscription accounting", () => {
+  it("uses the event model and keeps cached and reasoning counts within their totals", async () => {
+    const sessionsDir = await makeTempWorkspace();
+    const event = {
+      timestamp: "2026-12-15T12:00:00Z", type: "event_msg",
+      payload: { type: "token_count", info: {
+        model: null, model_name: "gpt-6.3-astra",
+        last_token_usage: { input_tokens: 80, cache_read_input_tokens: 50, output_tokens: 8, reasoning_output_tokens: 12 },
+      } },
+    };
+    await writeFile(path.join(sessionsDir, "rollout-test.jsonl"), JSON.stringify(event) + "\n");
+    const scan = await scanCodexLogs({ sessionsDir, cursors: new Map() });
+    expect(scan.turns).toMatchObject([{
+      model: "gpt-6.3-astra", input_tokens: 30, cached_tokens: 50, output_tokens: 0, reasoning_tokens: 8,
+    }]);
+  });
+
+  it("counts distinct Claude requests while excluding Vertex and incomplete estimates", async () => {
+    const projectsDir = await makeTempWorkspace();
+    const row = (requestId: string, output: number, model = "claude-sonnet-4-6") => JSON.stringify({
+      type: "assistant", timestamp: "2026-12-15T12:00:00Z", requestId,
+      message: { id: "shared", model, stop_reason: null, usage: { input_tokens: 12, output_tokens: output } },
+    });
+    const rows = [row("a", 1), row("a", 3), row("b", 4), row("req_vrtx_x", 7), row("c", 8, "claude-sonnet-4@20250514"), row("d", 0)];
+    await writeFile(path.join(projectsDir, "log.jsonl"), rows.join("\n") + "\n");
+    const scan = await scanClaudeLogs({
+      projectsDir, quotaFilePath: path.join(projectsDir, "missing"), cursors: new Map(), watermarks: new Map(),
+    });
+    expect(scan.turns.map(t => t.output_tokens)).toEqual([3, 4]);
+  });
+
+  it("skips inactive pools and accepts camel-case Antigravity buckets", () => {
+    const buckets = [
+      { id: "3p-5h", remaining_fraction: 1, resetTime: null },
+      { id: "gemini-weekly", remainingFraction: 0.75, resetTime: "2026-12-21T12:00:00Z" },
+    ];
+    const usage = JSON.stringify({ command: { data: { groups: [{ buckets }] } } });
+    expect(parseAgyUsageOutput(usage, "2026-12-15T12:00:00Z")).toMatchObject([{ window_type: "7d", used_percent: 25 }]);
   });
 });
 
@@ -187,18 +225,6 @@ describe("Codex CLI incremental rollout parser", () => {
     expect(bursts[0]?.payload.delta_input_tokens).toBe(50_000);
     expect(bursts[0]?.payload.delta_cached_tokens).toBe(170_000);
     expect(JSON.stringify(bursts)).not.toContain("private-repo");
-
-    const archive = path.join(root, ".codex", "archived_sessions");
-    await mkdir(archive, { recursive: true });
-    await rename(rollout, path.join(archive, path.basename(rollout)));
-    const archived = await scanCodexLogs({
-      sessionsDir: paths.codexSessionsDir,
-      sessionsDirs: paths.codexSessionsDirs,
-      cursors,
-    });
-    expect(archived.filesScanned).toBe(1);
-    expect(archived.bytesRead).toBe(0);
-    expect(archived.turns).toHaveLength(0);
   });
 });
 
@@ -849,383 +875,5 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     });
     expect(resolved.argv).toEqual([stableNpx, "--yes", "quotanerf", "sync"]);
     expect(resolved.envPath).not.toContain("_npx");
-  });
-
-  it("supports CodexBar-aligned parsers (Codex archived/subagent, Claude XDG/swap/Vertex/requestId, Antigravity SQLite protobuf + hardened usage + transcript switch) and one-shot PnP init --share --invite", async () => {
-    const root = await makeTempWorkspace();
-
-    // Pre-create claude-swap slot and XDG claude dir so resolveCliPaths auto-discovers them PnP
-    const swapSlotProj = path.join(root, ".claude-swap-backup", "sessions", "1-work", "projects", "p1");
-    const xdgClaudeProj = path.join(root, ".config", "claude", "projects", "p2");
-    await mkdir(swapSlotProj, { recursive: true });
-    await mkdir(xdgClaudeProj, { recursive: true });
-
-    const paths = resolveCliPaths({ homeDir: root });
-    expect(paths.claudeSettingsFile).toBe(path.join(root, ".config", "claude", "settings.json"));
-    const customHome = path.join(root, "custom-agy");
-    expect(resolveCliPaths({ homeDir: root, antigravityHome: customHome }).antigravityDbDirs)
-      .toContain(path.join(customHome, "conversations"));
-    expect(paths.codexSessionsDirs.some((d) => d.endsWith("archived_sessions"))).toBe(true);
-    expect(paths.claudeProjectsDirs.some((d) => d.includes(".config/claude/projects"))).toBe(true);
-    expect(paths.claudeProjectsDirs.some((d) => d.includes("1-work/projects"))).toBe(true);
-
-    // 1. Codex: archived_sessions + cache_read_input_tokens + copied-prefix subagent rollout guard
-    const archivedDir = path.join(root, ".codex", "archived_sessions");
-    await mkdir(archivedDir, { recursive: true });
-    await writeFile(
-      path.join(archivedDir, "rollout-subagent.jsonl"),
-      [
-        JSON.stringify({ timestamp: "2026-12-15T14:00:00Z", type: "session_meta", payload: { id: "child-1", cli_version: "0.175.0" } }),
-        // Embedded ancestor metadata proves copied prefix; its token_count must NOT be re-emitted
-        JSON.stringify({ timestamp: "2026-12-15T14:00:01Z", type: "session_meta", payload: { id: "parent-0" } }),
-        JSON.stringify({
-          timestamp: "2026-12-15T14:00:02Z",
-          type: "event_msg",
-          payload: {
-            type: "token_count",
-            info: {
-              last_token_usage: { input_tokens: 90_000, cached_input_tokens: 70_000, output_tokens: 4_000, reasoning_output_tokens: 1_000 },
-              total_token_usage: { input_tokens: 90_000, cached_input_tokens: 70_000, output_tokens: 4_000, reasoning_output_tokens: 1_000 },
-            },
-          },
-        }),
-        // First turn_context starts child's own suffix; total-only delta is 120k - 90k = 30k input
-        JSON.stringify({ timestamp: "2026-12-15T14:01:00Z", type: "turn_context", payload: { model_name: "gpt-5.3-codex", effort: "high", collaboration_mode: { settings: { model: null, reasoning_effort: null } } } }),
-        JSON.stringify({
-          timestamp: "2026-12-15T14:01:05Z",
-          type: "event_msg",
-          payload: {
-            type: "token_count",
-            info: {
-              model_name: "gpt-5.3-codex",
-              total_token_usage: { input_tokens: 120_000, cache_read_input_tokens: 85_000, output_tokens: 6_500, reasoning_output_tokens: 2_000 },
-            },
-          },
-        }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    const codexScan = await scanCodexLogs({
-      sessionsDir: paths.codexSessionsDir,
-      sessionsDirs: paths.codexSessionsDirs,
-      cursors: new Map(),
-    });
-    expect(codexScan.turns).toHaveLength(1);
-    expect(codexScan.turns[0]?.input_tokens).toBe(15_000);
-    expect(codexScan.turns[0]?.cached_tokens).toBe(15_000);
-    expect(codexScan.turns[0]?.output_tokens).toBe(1_500);
-    expect(codexScan.turns[0]?.reasoning_tokens).toBe(1_000);
-
-    // In-place plan_tier switch breaks burst anchor automatically (zero config PnP guard)
-    const switchedBursts = buildSettledBursts({
-      provider: "codex",
-      machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
-      turns: codexScan.turns,
-      quotas: [
-        {
-          provider: "codex",
-          timestamp_ms: Date.parse("2026-12-15T14:00:00Z"),
-          timestamp_iso: "2026-12-15T14:00:00Z",
-          window_type: "5h",
-          used_percent: 10,
-          resets_at_iso: "2026-12-15T19:00:00Z",
-          detected_plan_tier: "plus_20",
-        },
-        {
-          provider: "codex",
-          timestamp_ms: Date.parse("2026-12-15T14:05:00Z"),
-          timestamp_iso: "2026-12-15T14:05:00Z",
-          window_type: "5h",
-          used_percent: 25,
-          resets_at_iso: "2026-12-15T19:00:00Z",
-          detected_plan_tier: "pro_200",
-        },
-      ],
-    });
-    expect(switchedBursts).toHaveLength(0);
-
-    // 2. Claude: XDG + claude-swap discovery, (message.id, requestId) dedup, Vertex AI & proxy estimate filter
-    await writeFile(
-      path.join(xdgClaudeProj, "xdg.jsonl"),
-      [
-        // Vertex AI entry -> must be skipped
-        JSON.stringify({
-          type: "assistant",
-          timestamp: "2026-12-15T14:01:00Z",
-          requestId: "req_vrtx_01",
-          message: { id: "msg_vrtx_01", model: "claude-opus-4-5@20251101", usage: { input_tokens: 50_000, output_tokens: 5_000 } },
-        }),
-        // Incomplete proxy estimate (stop_reason null, output 0, no cache keys) -> must be skipped
-        JSON.stringify({
-          type: "assistant",
-          timestamp: "2026-12-15T14:01:10Z",
-          requestId: "req_a",
-          message: { id: "msg_shared", model: "claude-sonnet-4-6", stop_reason: null, usage: { input_tokens: 5_000, output_tokens: 0 } },
-        }),
-        // Real turn request A
-        JSON.stringify({
-          type: "assistant",
-          timestamp: "2026-12-15T14:01:20Z",
-          requestId: "req_a",
-          message: { id: "msg_shared", model: "claude-sonnet-4-6", stop_reason: "end_turn", usage: { input_tokens: 6_000, output_tokens: 1_200, cache_read_input_tokens: 10_000 } },
-        }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    await writeFile(
-      path.join(swapSlotProj, "swap.jsonl"),
-      JSON.stringify({
-        type: "assistant",
-        timestamp: "2026-12-15T14:02:00Z",
-        requestId: "req_b",
-        message: { id: "msg_shared", model: "claude-sonnet-4-6", stop_reason: "end_turn", usage: { input_tokens: 7_000, output_tokens: 1_800 } },
-      }) + "\n",
-      "utf8",
-    );
-    const claudeScan = await scanClaudeLogs({
-      projectsDir: paths.claudeProjectsDir,
-      projectsDirs: paths.claudeProjectsDirs,
-      quotaFilePath: paths.claudeQuotaFile,
-      cursors: new Map(),
-      watermarks: new Map(),
-    });
-    expect(claudeScan.turns).toHaveLength(2);
-    expect(claudeScan.turns.reduce((acc, t) => acc + t.output_tokens, 0)).toBe(3_000);
-
-    // 3. Antigravity: real SQLite gen_metadata protobuf decoding + incremental rowid cursor
-    const encodeVarint = (val: number): Array<number> => {
-      const out: Array<number> = [];
-      let n = BigInt(val);
-      while (n >= 0x80n) {
-        out.push(Number((n & 0x7fn) | 0x80n));
-        n >>= 7n;
-      }
-      out.push(Number(n));
-      return out;
-    };
-    const encodeFieldVarint = (fieldNum: number, val: number): Array<number> => [
-      ...encodeVarint((fieldNum << 3) | 0),
-      ...encodeVarint(val),
-    ];
-    const encodeFieldBytes = (fieldNum: number, payload: ReadonlyArray<number>): Array<number> => [
-      ...encodeVarint((fieldNum << 3) | 2),
-      ...encodeVarint(payload.length),
-      ...payload,
-    ];
-    const buildGenProto = (sec: number, model: string, inp: number, cache: number, outTok: number, reason: number): Uint8Array => {
-      const usageMsg = [
-        ...encodeFieldVarint(1, 1298), // modelID enum: must NEVER be counted as tokens
-        ...encodeFieldVarint(2, inp),
-        ...encodeFieldVarint(5, cache),
-        ...encodeFieldVarint(9, reason),
-        ...encodeFieldVarint(10, outTok),
-      ];
-      const tsMsg = [...encodeFieldVarint(1, sec), ...encodeFieldVarint(2, 0)];
-      const genMsg = encodeFieldBytes(4, tsMsg);
-      const modelBytes = Array.from(new TextEncoder().encode(model));
-      const chatMsg = [
-        ...encodeFieldBytes(4, usageMsg),
-        ...encodeFieldBytes(9, genMsg),
-        ...encodeFieldBytes(19, modelBytes),
-      ];
-      return new Uint8Array(encodeFieldBytes(1, chatMsg));
-    };
-
-    const protoSample = buildGenProto(1797343200, "gemini-4-neon", 12_000, 80_000, 3_400, 1_100);
-    const decodedProto = decodeAgyGenMetadataProto(protoSample);
-    expect(decodedProto?.usage).toEqual({ newInput: 12_000, cacheRead: 80_000, output: 3_400, reasoning: 1_100 });
-    expect(decodedProto?.model).toBe("gemini-4-neon");
-
-    const agyConvDir = path.join(root, ".gemini", "antigravity-cli", "conversations");
-    await mkdir(agyConvDir, { recursive: true });
-    const dbPath = path.join(agyConvDir, "conv-proto.db");
-    const db = new DatabaseSync(dbPath);
-    try {
-      db.exec("CREATE TABLE gen_metadata (id INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL)");
-      db.prepare("INSERT INTO gen_metadata (data) VALUES (?)").run(protoSample);
-    } finally {
-      db.close();
-    }
-
-    const legacy = path.join(paths.antigravityBrainDir, "conv-proto", ".system_generated", "logs");
-    await mkdir(legacy, { recursive: true });
-    await writeFile(path.join(legacy, "transcript.jsonl"), JSON.stringify({
-      source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-15T14:00:00Z",
-      input_tokens: 12_000, output_tokens: 3_400,
-    }) + "\n");
-    const agyCursors = new Map();
-    const agyDbScan1 = await scanAntigravityLogs({
-      brainDir: paths.antigravityBrainDir,
-      brainDirs: paths.antigravityBrainDirs,
-      dbDirs: paths.antigravityDbDirs,
-      settingsFilePath: paths.antigravitySettingsFile,
-      quotaFilePath: paths.antigravityQuotaFile,
-      cursors: agyCursors,
-    });
-    expect(agyDbScan1.turns).toHaveLength(1);
-    expect(agyDbScan1.turns[0]?.input_tokens).toBe(12_000);
-    expect(agyDbScan1.turns[0]?.output_tokens).toBe(3_400);
-    expect(agyDbScan1.turns[0]?.reasoning_tokens).toBe(1_100);
-
-    // Second scan reads 0 new rows; appending a 2nd row reads strictly the new row
-    const agyDbScan2 = await scanAntigravityLogs({
-      brainDir: paths.antigravityBrainDir,
-      brainDirs: paths.antigravityBrainDirs,
-      dbDirs: paths.antigravityDbDirs,
-      settingsFilePath: paths.antigravitySettingsFile,
-      quotaFilePath: paths.antigravityQuotaFile,
-      cursors: agyCursors,
-    });
-    expect(agyDbScan2.turns).toHaveLength(0);
-
-    const protoSample2 = buildGenProto(1797343200, "gemini-4-neon", 8_000, 10_000, 2_000, 500);
-    const db2 = new DatabaseSync(dbPath);
-    try {
-      // A valid generation past the first 10,000 rows must reach this same scan.
-      db2.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 10000)
-        INSERT INTO gen_metadata (data) SELECT zeroblob(1) FROM n`);
-      db2.prepare("INSERT INTO gen_metadata (data) VALUES (?)").run(protoSample2);
-    } finally {
-      db2.close();
-    }
-    const agyDbScan3 = await scanAntigravityLogs({
-      brainDir: paths.antigravityBrainDir,
-      brainDirs: paths.antigravityBrainDirs,
-      dbDirs: paths.antigravityDbDirs,
-      settingsFilePath: paths.antigravitySettingsFile,
-      quotaFilePath: paths.antigravityQuotaFile,
-      cursors: agyCursors,
-    });
-    expect(agyDbScan3.turns).toHaveLength(1);
-    expect(agyDbScan3.turns[0]?.input_tokens).toBe(8_000);
-
-    // 4. Antigravity hardened usage parser (camelCase, top-level groups, oneof, disabled) + version check + statusLine hook
-    expect(isSupportedAgyVersion("agy 1.5.22")).toBe(true);
-    expect(isSupportedAgyVersion("agy 1.5.21")).toBe(false);
-    const camelUsage = JSON.stringify({
-      groups: [
-        {
-          buckets: [
-            { bucketId: "claude-5h", remainingFraction: 0.1, resetTime: "2026-12-15T19:00:00Z" },
-            { bucketId: "gemini-5h", remaining: { case: "remainingFraction", value: 0.75 }, resetTime: "2026-12-15T19:00:00Z" },
-            { bucketId: "gemini-weekly", disabled: true, remainingFraction: 0.5, resetTime: "2026-12-22T07:00:00Z" },
-          ],
-        },
-      ],
-    });
-    const camelQuotas = parseAgyUsageOutput(camelUsage, "2026-12-15T14:00:00Z", "1.5.29");
-    expect(camelQuotas).toHaveLength(1);
-    expect(camelQuotas[0]?.used_percent).toBe(25);
-
-    await runCli(["hook", "agy-statusline"], {
-      paths,
-      io: createBufferedIo(
-        JSON.stringify({
-          capturedAt: "2026-12-15T14:10:00Z",
-          quota: { "claude-5h": { fraction: 0.1, reset: "2026-12-15T19:00:00Z" }, "gemini-5h": { fraction: 0.68, reset: "2026-12-15T19:00:00Z" } },
-        }),
-      ).io,
-    });
-    const recorded = await readFile(paths.antigravityQuotaFile, "utf8");
-    expect(recorded.trim().split("\n")).toHaveLength(1);
-    expect(recorded).toContain('"used_percent":32');
-
-    // 5. Antigravity mid-conversation switch from transcript.jsonl -> transcript_full.jsonl must NOT replay earlier turns
-    const switchDir = path.join(paths.antigravityBrainDir, "conv-switch", ".system_generated", "logs");
-    await mkdir(switchDir, { recursive: true });
-    const step1 = JSON.stringify({
-      source: "MODEL",
-      type: "PLANNER_RESPONSE",
-      created_at: "2026-12-15T14:00:00Z",
-      input_tokens: 5_000,
-      output_tokens: 1_000,
-    });
-    const step2 = JSON.stringify({
-      source: "MODEL",
-      type: "PLANNER_RESPONSE",
-      created_at: "2026-12-15T14:03:00Z",
-      input_tokens: 6_000,
-      output_tokens: 1_200,
-    });
-    await writeFile(path.join(switchDir, "transcript.jsonl"), step1 + "\n", "utf8");
-    const sw1 = await scanAntigravityLogs({
-      brainDir: paths.antigravityBrainDir,
-      brainDirs: paths.antigravityBrainDirs,
-      dbDirs: [],
-      settingsFilePath: paths.antigravitySettingsFile,
-      quotaFilePath: paths.antigravityQuotaFile,
-      cursors: agyCursors,
-    });
-    expect(sw1.turns).toHaveLength(1);
-
-    await writeFile(path.join(switchDir, "transcript_full.jsonl"), step1 + "\n" + step2 + "\n", "utf8");
-    const sw2 = await scanAntigravityLogs({
-      brainDir: paths.antigravityBrainDir,
-      brainDirs: paths.antigravityBrainDirs,
-      dbDirs: [],
-      settingsFilePath: paths.antigravitySettingsFile,
-      quotaFilePath: paths.antigravityQuotaFile,
-      cursors: agyCursors,
-    });
-    expect(sw2.turns).toHaveLength(1);
-    expect(sw2.turns[0]?.input_tokens).toBe(6_000);
-
-    // 6. CLI init --share --invite and share redeem against a real local HTTP server
-    const receivedCodes: Array<string> = [];
-    const inviteServer = createServer(async (req, res) => {
-      const chunks: Array<Buffer> = [];
-      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c)));
-      res.setHeader("content-type", "application/json");
-      if (req.url === "/api/v1/auth/github/device") {
-        res.end(
-          JSON.stringify({
-            device_code: "dev_code_pnp",
-            user_code: "PNP-1234",
-            verification_uri: "https://github.com/login/device",
-            expires_in: 900,
-            interval: 1,
-          }),
-        );
-        return;
-      }
-      if (req.url === "/api/v1/auth/github/poll") {
-        res.end(JSON.stringify({ status: "authorized", contributor_token: "qn_pnp_contrib_tok" }));
-        return;
-      }
-      if (req.url === "/api/v1/auth/invite/redeem") {
-        const parsed = Schema.decodeUnknownSync(
-          Schema.fromJsonString(Schema.Struct({ invite_code: Schema.String })),
-        )(Buffer.concat(chunks).toString("utf8"));
-        receivedCodes.push(parsed.invite_code);
-        res.end(JSON.stringify({ status: "trusted", trust_tier: "trusted" }));
-        return;
-      }
-      res.statusCode = 404;
-      res.end();
-    });
-    await new Promise<void>((resolve) => inviteServer.listen(0, "127.0.0.1", () => resolve()));
-    activeServers.push(inviteServer);
-    const invAddr = Schema.decodeUnknownOption(Schema.Struct({ port: Schema.Int }))(inviteServer.address());
-    const invPort = Option.isSome(invAddr) ? invAddr.value.port : 0;
-
-    const fakeCode1 = "qn_inv_" + "a".repeat(48);
-    const initBuf = createBufferedIo();
-    await runCli(
-      ["init", "--share", "--invite", fakeCode1, "--api-url", "http://127.0.0.1:" + String(invPort)],
-      { paths, io: initBuf.io },
-    );
-    expect(receivedCodes).toEqual([fakeCode1]);
-    expect(initBuf.out.join("\n")).toContain("promoted to trusted tier");
-    // Auto-installed Claude statusLine hook in PnP init because Claude logs were detected
-    expect(await readFile(paths.claudeSettingsFile, "utf8")).toContain("quotanerf hook claude-statusline");
-
-    const fakeCode2 = "qn_inv_" + "b".repeat(48);
-    const redeemBuf = createBufferedIo();
-    await runCli(
-      ["share", "redeem", fakeCode2, "--api-url", "http://127.0.0.1:" + String(invPort)],
-      { paths, io: redeemBuf.io },
-    );
-    expect(receivedCodes).toEqual([fakeCode1, fakeCode2]);
-    expect(redeemBuf.out.join("\n")).toContain("promoted to trusted tier");
   });
 });
