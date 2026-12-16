@@ -79,6 +79,47 @@ describe("Privacy guardrails", () => {
   });
 });
 
+describe("Subscription accounting", () => {
+  it("uses the event model and keeps cached and reasoning counts within their totals", async () => {
+    const sessionsDir = await makeTempWorkspace();
+    const event = {
+      timestamp: "2026-12-15T12:00:00Z", type: "event_msg",
+      payload: { type: "token_count", info: {
+        model: null, model_name: "gpt-6.3-astra",
+        last_token_usage: { input_tokens: 80, cache_read_input_tokens: 50, output_tokens: 8, reasoning_output_tokens: 12 },
+      } },
+    };
+    await writeFile(path.join(sessionsDir, "rollout-test.jsonl"), JSON.stringify(event) + "\n");
+    const scan = await scanCodexLogs({ sessionsDir, cursors: new Map() });
+    expect(scan.turns).toMatchObject([{
+      model: "gpt-6.3-astra", input_tokens: 30, cached_tokens: 50, output_tokens: 0, reasoning_tokens: 8,
+    }]);
+  });
+
+  it("counts distinct Claude requests while excluding Vertex and incomplete estimates", async () => {
+    const projectsDir = await makeTempWorkspace();
+    const row = (requestId: string, output: number, model = "claude-sonnet-4-6") => JSON.stringify({
+      type: "assistant", timestamp: "2026-12-15T12:00:00Z", requestId,
+      message: { id: "shared", model, stop_reason: null, usage: { input_tokens: 12, output_tokens: output } },
+    });
+    const rows = [row("a", 1), row("a", 3), row("b", 4), row("req_vrtx_x", 7), row("c", 8, "claude-sonnet-4@20250514"), row("d", 0)];
+    await writeFile(path.join(projectsDir, "log.jsonl"), rows.join("\n") + "\n");
+    const scan = await scanClaudeLogs({
+      projectsDir, quotaFilePath: path.join(projectsDir, "missing"), cursors: new Map(), watermarks: new Map(),
+    });
+    expect(scan.turns.map(t => t.output_tokens)).toEqual([3, 4]);
+  });
+
+  it("skips inactive pools and accepts camel-case Antigravity buckets", () => {
+    const buckets = [
+      { id: "3p-5h", remaining_fraction: 1, resetTime: null },
+      { id: "gemini-weekly", remainingFraction: 0.75, resetTime: "2026-12-21T12:00:00Z" },
+    ];
+    const usage = JSON.stringify({ command: { data: { groups: [{ buckets }] } } });
+    expect(parseAgyUsageOutput(usage, "2026-12-15T12:00:00Z")).toMatchObject([{ window_type: "7d", used_percent: 25 }]);
+  });
+});
+
 describe("Codex CLI incremental rollout parser", () => {
   it("extracts mutually exclusive tokens, identifies 5h/7d by window_minutes, and respects byte offsets", async () => {
     const root = await makeTempWorkspace();

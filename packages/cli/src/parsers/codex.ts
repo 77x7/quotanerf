@@ -16,6 +16,7 @@ import {
 const CodexTokenUsage = Schema.Struct({
   input_tokens: Schema.optionalKey(Schema.Finite),
   cached_input_tokens: Schema.optionalKey(Schema.Finite),
+  cache_read_input_tokens: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   output_tokens: Schema.optionalKey(Schema.Finite),
   reasoning_output_tokens: Schema.optionalKey(Schema.Finite),
   total_tokens: Schema.optionalKey(Schema.Finite),
@@ -34,14 +35,17 @@ const CodexRateLimits = Schema.Struct({
 });
 
 const CodexTokenInfo = Schema.Struct({
+  model: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  model_name: Schema.optionalKey(Schema.NullOr(Schema.String)),
   last_token_usage: Schema.optionalKey(Schema.NullOr(CodexTokenUsage)),
   total_token_usage: Schema.optionalKey(Schema.NullOr(CodexTokenUsage)),
 });
 
 const CodexPayload = Schema.Struct({
+  model_name: Schema.optionalKey(Schema.NullOr(Schema.String)),
   type: Schema.optionalKey(Schema.String),
   cli_version: Schema.optionalKey(Schema.String),
-  model: Schema.optionalKey(Schema.String),
+  model: Schema.optionalKey(Schema.NullOr(Schema.String)),
   effort: Schema.optionalKey(Schema.String),
   collaboration_mode: Schema.optionalKey(
     Schema.Struct({
@@ -106,7 +110,7 @@ interface RawTokenCounts {
 function readTokenCounts(usage: typeof CodexTokenUsage.Type): RawTokenCounts {
   return {
     input: Math.max(0, Math.round(usage.input_tokens ?? 0)),
-    cached: Math.max(0, Math.round(usage.cached_input_tokens ?? 0)),
+    cached: Math.max(0, Math.round(usage.cached_input_tokens ?? usage.cache_read_input_tokens ?? 0)),
     output: Math.max(0, Math.round(usage.output_tokens ?? 0)),
     reasoning: Math.max(0, Math.round(usage.reasoning_output_tokens ?? 0)),
   };
@@ -163,6 +167,7 @@ function resolveRawDelta(
 }
 
 function extractTurnFromInfo(
+  payload: typeof CodexPayload.Type,
   info: typeof CodexTokenInfo.Type,
   fileState: MutableCodexFileState,
   timestampIso: string,
@@ -175,8 +180,9 @@ function extractTurnFromInfo(
   // inclusive of reasoning_output_tokens; convert to mutually exclusive counts.
   const uncachedInput = Math.max(0, delta.input - delta.cached);
   const nonReasoningOutput = Math.max(0, delta.output - delta.reasoning);
-  const cached = delta.cached;
-  const reasoning = delta.reasoning;
+  const cached = Math.min(delta.cached, delta.input);
+  const reasoning = Math.min(delta.reasoning, delta.output);
+  const eventModel = info.model ?? info.model_name ?? payload.model ?? payload.model_name;
   if (uncachedInput + cached + nonReasoningOutput + reasoning <= 0) {
     return null;
   }
@@ -185,7 +191,7 @@ function extractTurnFromInfo(
     provider: "codex",
     timestamp_ms: timestampMs,
     timestamp_iso: timestampIso,
-    model: normalizeModelId(fileState.model, "gpt-5.3-codex"),
+    model: normalizeModelId(eventModel ?? fileState.model, "gpt-5.3-codex"),
     reasoning_effort: normalizeReasoningEffort(fileState.effort),
     cli_version: normalizeCliVersion(fileState.cliVersion),
     input_tokens: uncachedInput,
@@ -236,7 +242,7 @@ function applyCodexTurnContext(
   fileState: MutableCodexFileState,
 ): void {
   const settings = payload.collaboration_mode?.settings;
-  const nextModel = payload.model ?? settings?.model ?? undefined;
+  const nextModel = payload.model ?? payload.model_name ?? settings?.model ?? undefined;
   if (nextModel !== undefined) fileState.model = nextModel;
   const nextEffort = payload.effort ?? settings?.reasoning_effort ?? undefined;
   if (nextEffort !== undefined) fileState.effort = nextEffort;
@@ -285,7 +291,7 @@ function processCodexLine(
   const tsIso = formatUtcIso(new Date(tsMs));
 
   if (payload.info !== null && payload.info !== undefined) {
-    const turn = extractTurnFromInfo(payload.info, fileState, tsIso, tsMs);
+    const turn = extractTurnFromInfo(payload, payload.info, fileState, tsIso, tsMs);
     if (turn !== null) turns.push(turn);
   }
   if (payload.rate_limits !== null && payload.rate_limits !== undefined) {

@@ -23,6 +23,7 @@ const ClaudeUsage = Schema.Struct({
 });
 
 const ClaudeProjectLine = Schema.Struct({
+  requestId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   type: Schema.optionalKey(Schema.String),
   timestamp: Schema.optionalKey(Schema.String),
   version: Schema.optionalKey(Schema.String),
@@ -30,6 +31,7 @@ const ClaudeProjectLine = Schema.Struct({
     Schema.Struct({
       id: Schema.optionalKey(Schema.String),
       model: Schema.optionalKey(Schema.String),
+      stop_reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
       usage: Schema.optionalKey(ClaudeUsage),
     }),
   ),
@@ -65,6 +67,23 @@ const ClaudeSettings = Schema.Struct({
     }),
   ),
 });
+
+function claudeMessageKey(messageId: string | undefined, requestId: string | null | undefined) {
+  if (!messageId) return undefined;
+  const request = requestId?.trim();
+  return request ? messageId + ":" + request : messageId;
+}
+
+function skipClaudeUsage(rec: typeof ClaudeProjectLine.Type) {
+  const message = rec.message;
+  const usage = message?.usage;
+  // Vertex requests are billed outside Claude subscriptions.
+  if (message?.id?.includes("_vrtx_") || rec.requestId?.includes("_vrtx_") ||
+      /^claude-.*@\d{8}$/.test(message?.model ?? "")) return true;
+  return message?.stop_reason === null && (usage?.input_tokens ?? 0) > 0 &&
+    usage?.output_tokens === 0 && usage.cache_read_input_tokens === undefined &&
+    usage.cache_creation_input_tokens === undefined;
+}
 
 const ClaudeProjectLineJson = Schema.fromJsonString(ClaudeProjectLine);
 const ClaudeStatusLineJson = Schema.fromJsonString(ClaudeStatusLineInput);
@@ -234,6 +253,7 @@ function collectClaudeBatchSnapshots(
     const tsMs = Date.parse(rec.timestamp);
     if (Number.isNaN(tsMs)) continue;
 
+    if (skipClaudeUsage(rec)) continue;
     const usage = rec.message.usage;
     const inputTokens = Math.max(0, Math.round(usage.input_tokens ?? 0));
     const cachedTokens = Math.max(0, Math.round(usage.cache_read_input_tokens ?? 0));
@@ -241,7 +261,7 @@ function collectClaudeBatchSnapshots(
     const outputTokens = Math.max(0, Math.round(usage.output_tokens ?? 0));
     if (inputTokens + cachedTokens + cacheWriteTokens + outputTokens <= 0) continue;
 
-    const msgId = rec.message.id ?? `${filePath}#${anonymousIndex++}`;
+    const msgId = claudeMessageKey(rec.message.id, rec.requestId) ?? `${filePath}#${anonymousIndex++}`;
     const existing = batchBest.get(msgId);
     if (existing === undefined || outputTokens >= existing.outputTokens) {
       batchBest.set(msgId, {

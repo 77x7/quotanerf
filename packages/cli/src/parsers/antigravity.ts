@@ -36,9 +36,18 @@ const AgySettings = Schema.Struct({
 
 const AgyUsageBucket = Schema.Struct({
   id: Schema.String,
-  remaining_fraction: Schema.Finite,
-  reset_time: Schema.String,
+  remaining_fraction: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  remainingFraction: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  resetTime: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  reset_time: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
+
+function readAgyBucket(bucket: typeof AgyUsageBucket.Type) {
+  const fraction = bucket.remaining_fraction ?? bucket.remainingFraction;
+  const resetMs = Date.parse(bucket.reset_time ?? bucket.resetTime ?? "");
+  if (fraction == null || fraction < 0 || fraction > 1 || !(resetMs > 0)) return null;
+  return { resetMs, usedPercent: Number(((1 - fraction) * 100).toFixed(4)) };
+}
 
 const AgyUsageOutput = Schema.Struct({
   status: Schema.optionalKey(Schema.String),
@@ -97,10 +106,9 @@ export function parseAgyUsageOutput(
       if (windowType === null) continue;
       if (!isPrimaryGemini && seenWindow.has(windowType)) continue;
 
-      const resetMs = Date.parse(bucket.reset_time);
-      if (Number.isNaN(resetMs) || resetMs <= 0) continue;
-
-      const usedPercent = Math.min(100, Math.max(0, Number(((1 - bucket.remaining_fraction) * 100).toFixed(4))));
+      const reading = readAgyBucket(bucket);
+      if (!reading) continue;
+      const { resetMs, usedPercent } = reading;
       snapshots.push({
         provider: "antigravity",
         timestamp_ms: tsMs,
