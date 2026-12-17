@@ -168,7 +168,9 @@ export async function collectionHealth(paths: CliPaths, config: CliConfig, detec
       .sort((a, b) => b.timestamp_ms - a.timestamp_ms)[0];
     const sample = state.last_quota_ms?.[provider] ?? anchor?.timestamp_ms;
     const queued = state.pending_uploads.filter(entry => entry.payload.provider === provider).length;
-    const tier = config.plan_tiers[provider] ?? anchor?.detected_plan_tier;
+    const tier = config.proxy && provider !== "antigravity"
+      ? undefined
+      : config.plan_tiers[provider] ?? anchor?.detected_plan_tier;
     const probe = provider === "claude" ? state.claude_probe : undefined;
     const advice = probe && probe.checked_ms >= (sample ?? 0) ? probeAdvice.get(probe.outcome) : undefined;
     function reason() {

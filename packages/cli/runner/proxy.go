@@ -10,33 +10,37 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-type proxyConfig struct {
-	EnabledAt int64  `json:"enabled_at"`
-	URL       string `json:"url"`
-	KeyFile   string `json:"key_file"`
-	Retention int64  `json:"retention_seconds"`
-}
-
-type proxyCursor struct {
-	DroppedRows int               `json:"dropped_rows"`
-	Checked     int64             `json:"checked_ms"`
-	Snapshots   map[string]Quota  `json:"snapshots"`
-	Trailing    map[string][]Turn `json:"trailing"`
-	Preview     []Entry           `json:"preview"`
+func isKnownProxyModel(provider, model string) bool {
+	switch provider {
+	case "codex":
+		return strings.HasPrefix(model, "gpt-") ||
+			strings.HasPrefix(model, "codex-") ||
+			model == "o1" || strings.HasPrefix(model, "o1-") ||
+			model == "o3" || strings.HasPrefix(model, "o3-") ||
+			model == "o4" || strings.HasPrefix(model, "o4-")
+	case "claude":
+		return strings.HasPrefix(model, "claude-")
+	default:
+		return false
+	}
 }
 
 type proxyAccount struct {
-	AuthIndex string `json:"auth_index"`
-	Type      string
-	Provider  string
-	Disabled  bool
-	IDToken   struct {
+	Organization string `json:"organization_type"`
+	Rate         string `json:"rate_limit_tier"`
+	Success      *int64 `json:"success"`
+	AuthIndex    string `json:"auth_index"`
+	Type         string
+	Provider     string
+	Disabled     bool
+	IDToken      struct {
 		Plan string `json:"plan_type"`
 	} `json:"id_token"`
 	Models map[string]json.RawMessage `json:"model_quotas"`
@@ -76,12 +80,42 @@ type proxyUsage struct {
 	} `json:"token_breakdown"`
 }
 
-func (a proxyAccount) snapshots(c Config) map[string]Quota {
-	latest := map[string]Quota{}
-	provider := a.Type
-	if provider == "" {
-		provider = a.Provider
+func (a proxyAccount) provider() string {
+	if a.Type != "" {
+		return a.Type
 	}
+	return a.Provider
+}
+
+func (a proxyAccount) claudePlan(fallback string) string {
+	switch a.Organization {
+	case "claude_team":
+		if fallback == "claude_team_standard" || fallback == "claude_team_premium" {
+			return fallback
+		}
+		return ""
+	case "claude_pro":
+		return "claude_pro_20"
+	case "", "claude_max":
+		switch a.Rate {
+		case "default_claude_pro":
+			return "claude_pro_20"
+		case "default_claude_max_5x":
+			return "claude_max_100"
+		case "default_claude_max_20x":
+			return "claude_max_200"
+		case "":
+			if a.Organization == "" {
+				return fallback
+			}
+		}
+	}
+	return ""
+}
+
+func (a proxyAccount) snapshots(enabledAt int64, fallback string) map[string]Quota {
+	latest := map[string]Quota{}
+	provider := a.provider()
 	if provider != "codex" && provider != "claude" {
 		return latest
 	}
@@ -97,7 +131,7 @@ func (a proxyAccount) snapshots(c Config) map[string]Quota {
 			continue
 		}
 		ms, ok := parseTimestampMs(model.Observed)
-		if !ok || ms < c.Proxy.EnabledAt {
+		if !ok || ms < enabledAt {
 			continue
 		}
 		h := map[string]string{}
@@ -105,7 +139,7 @@ func (a proxyAccount) snapshots(c Config) map[string]Quota {
 			h[strings.ToLower(k)] = strings.TrimSpace(v)
 		}
 		slots := []string{"5h", "7d"}
-		tier := c.PlanTiers["claude"]
+		tier := a.claudePlan(fallback)
 		if provider == "codex" {
 			slots = []string{"primary", "secondary"}
 			plan := h["x-codex-plan-type"]
@@ -173,11 +207,15 @@ func (u proxyUsage) turn(provider string) (Turn, bool) {
 		return Turn{}, false
 	}
 
-	return Turn{Provider: provider, TimestampMs: ms, TimestampIso: formatUtcIsoMs(ms), Model: normalizeModelID(u.Model, "unknown"), ReasoningEffort: normalizeReasoningEffort(u.Effort), CliVersion: "unknown", Turns: 1, InputTokens: input, CachedTokens: cached, CacheWriteTokens: write, OutputTokens: output, ReasoningTokens: reasoning}, true
+	model := normalizeModelID(u.Model, "unknown")
+	if !isKnownProxyModel(provider, model) {
+		model = "unknown"
+	}
+	return Turn{Provider: provider, TimestampMs: ms, TimestampIso: formatUtcIsoMs(ms), Model: model, ReasoningEffort: normalizeReasoningEffort(u.Effort), CliVersion: "unknown", Turns: 1, InputTokens: input, CachedTokens: cached, CacheWriteTokens: write, OutputTokens: output, ReasoningTokens: reasoning}, true
 }
 
 func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.RawMessage, now int64) *proxyCursor {
-	next := &proxyCursor{Checked: now, Snapshots: map[string]Quota{}, Trailing: map[string][]Turn{}, Preview: []Entry{}}
+	next := &proxyCursor{Checked: now, Success: map[string]int64{}, Snapshots: map[string]Quota{}, Trailing: map[string][]Turn{}, Preview: []Entry{}}
 	continuous := prev != nil && now >= prev.Checked && now-prev.Checked <= c.Proxy.Retention*1000
 	usage := map[string][]proxyUsage{}
 	incomplete := map[string]bool{}
@@ -209,11 +247,39 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.
 			usage[u.AuthIndex] = append(usage[u.AuthIndex], u)
 		}
 	}
+	claudeCount := 0
 	for _, file := range files {
-		if file.Disabled || file.AuthIndex == "" {
+		if !file.Disabled && file.provider() == "claude" {
+			claudeCount++
+		}
+	}
+	for _, file := range files {
+		provider := file.provider()
+		if file.Disabled || file.AuthIndex == "" || (provider != "claude" && provider != "codex") {
 			continue
 		}
-		windows := file.snapshots(c)
+		account := fmt.Sprintf("%x", sha256.Sum256([]byte(provider+":"+file.AuthIndex)))
+		fallback, explicit := c.Proxy.ClaudePlans[account]
+		if !explicit && claudeCount == 1 {
+			fallback = c.PlanTiers["claude"]
+		}
+		next.Success[account] = *file.Success
+		gap := true
+		if continuous {
+			prior, ok := prev.Success[account]
+			gap = !ok || *file.Success < prior || *file.Success-prior > int64(len(usage[file.AuthIndex]))
+		}
+		partial := gap || incomplete[file.AuthIndex]
+		fresh := make([]Turn, 0, len(usage[file.AuthIndex]))
+		for _, row := range usage[file.AuthIndex] {
+			t, ok := row.turn(provider)
+			if !ok {
+				partial = true
+				continue
+			}
+			fresh = append(fresh, t)
+		}
+		windows := file.snapshots(c.Proxy.EnabledAt, fallback)
 		for _, window := range []string{"5h", "7d"} {
 			q, ok := windows[window]
 			if !ok {
@@ -226,15 +292,7 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.
 				old = prev.Snapshots[id]
 				turns = prev.Trailing[id]
 			}
-			partial := incomplete[file.AuthIndex]
-			for _, row := range usage[file.AuthIndex] {
-				t, ok := row.turn(q.Provider)
-				if !ok {
-					partial = true
-					continue
-				}
-				turns = append(turns, t)
-			}
+			turns = append(turns, fresh...)
 			next.Snapshots[id] = q
 			interval := []Turn{}
 			for _, t := range turns {
@@ -264,16 +322,28 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.
 	return next
 }
 
+var errNoCredentialsRoute = errors.New("CLIProxyAPI v8 credentials route unavailable")
+var errQueueSettings = errors.New("Enable CLIProxyAPI usage statistics and set queue retention to at least 900 seconds")
 var errProxy = errors.New("CLIProxyAPI collection failed. Check management access and queue settings")
 
 func (s *State) collectProxy(c Config, statePath string) error {
 	p := c.Proxy
 	base, err := url.Parse(p.URL)
-	if err != nil || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || p.Retention < 900 || p.Retention > 3600 || safePath(p.KeyFile) != nil {
+	if err != nil || base.Hostname() == "" || base.User != nil || strings.ContainsAny(p.URL, "?#@\\") {
+		return errProxy
+	}
+	if !slices.Contains([]string{"", "/v0/management", "/v8/management"}, strings.TrimSuffix(base.EscapedPath(), "/")) || p.Retention < 900 || p.Retention > 3600 {
 		return errProxy
 	}
 	local := slices.Contains([]string{"127.0.0.1", "localhost", "::1"}, base.Hostname())
 	if base.Scheme != "https" && !(local && base.Scheme == "http") {
+		return errProxy
+	}
+	if !filepath.IsAbs(p.KeyFile) || strings.HasPrefix(filepath.ToSlash(p.KeyFile), "//") || strings.EqualFold(filepath.Base(p.KeyFile), "reporter.key") || safePath(p.KeyFile) != nil {
+		return errProxy
+	}
+	info, err := os.Lstat(p.KeyFile)
+	if err != nil || !info.Mode().IsRegular() {
 		return errProxy
 	}
 	data, err := os.ReadFile(p.KeyFile)
@@ -282,8 +352,10 @@ func (s *State) collectProxy(c Config, statePath string) error {
 		return errProxy
 	}
 	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	root := base.Scheme + "://" + base.Host
+	management := root + "/v8/management"
 	get := func(endpoint string, target any) error {
-		req, err := http.NewRequest("GET", strings.TrimRight(p.URL, "/")+endpoint, nil)
+		req, err := http.NewRequest("GET", management+endpoint, nil)
 		if err != nil {
 			return errProxy
 		}
@@ -293,6 +365,9 @@ func (s *State) collectProxy(c Config, statePath string) error {
 			return errProxy
 		}
 		defer res.Body.Close()
+		if res.StatusCode == 404 && endpoint == "/credentials" {
+			return errNoCredentialsRoute
+		}
 		if res.StatusCode != 200 {
 			return errProxy
 		}
@@ -303,16 +378,39 @@ func (s *State) collectProxy(c Config, statePath string) error {
 		return nil
 	}
 	var auth struct{ Files []json.RawMessage }
-	if get("/auth-files", &auth) != nil || auth.Files == nil {
+	settingsPath, queue := "/config/observability/usage", "/observability/usage/queue"
+	err = get("/credentials", &auth)
+	if err == errNoCredentialsRoute {
+		management = root + "/v0/management"
+		settingsPath, queue = "/config", "/usage-queue"
+		err = get("/auth-files", &auth)
+	}
+	if err != nil || auth.Files == nil {
 		return errProxy
 	}
 	files := make([]proxyAccount, 0, len(auth.Files))
 	for _, raw := range auth.Files {
 		var file proxyAccount
-		if json.Unmarshal(raw, &file) == nil {
+		if json.Unmarshal(raw, &file) == nil && file.Success != nil && *file.Success >= 0 && *file.Success <= 1<<53-1 {
 			files = append(files, file)
+		} else if file.Type == "claude" || file.Provider == "claude" {
+			// A malformed Claude credential can still make the global tier ambiguous.
+			c.PlanTiers = nil
 		}
 	}
+	var settings struct {
+		Enabled   bool  `json:"usage-statistics-enabled"`
+		Retention int64 `json:"redis-usage-queue-retention-seconds"`
+	}
+	if err := get(settingsPath, &settings); err != nil {
+		return err
+	}
+	if !settings.Enabled || settings.Retention < 900 {
+		return errQueueSettings
+	}
+	effective := *p
+	effective.Retention = min(p.Retention, settings.Retention)
+	c.Proxy = &effective
 	// Invalidate before the destructive read, even if saving the new cursor later fails.
 	prev := s.Proxy
 	s.Proxy = nil
@@ -321,12 +419,14 @@ func (s *State) collectProxy(c Config, statePath string) error {
 			return err
 		}
 	}
-	now := time.Now().UnixMilli()
+	started := time.Now().UnixMilli()
 	var rows []json.RawMessage
-	if get("/usage-queue?count=10000", &rows) != nil || rows == nil || len(rows) >= 10000 {
+	if get(queue+"?count=10000", &rows) != nil || rows == nil || len(rows) >= 10000 {
 		return nil
 	}
-	s.Proxy = settleProxy(c, prev, files, rows, now)
+	// Bound the gap from the previous request's start through this response.
+	s.Proxy = settleProxy(c, prev, files, rows, time.Now().UnixMilli())
+	s.Proxy.Checked = started
 	for _, q := range s.Proxy.Snapshots {
 		s.LastQuotaMs[q.Provider] = max(s.LastQuotaMs[q.Provider], q.TimestampMs)
 	}

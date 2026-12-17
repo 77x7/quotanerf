@@ -30,6 +30,7 @@ export const CliConfig = Schema.Struct({
     url: Schema.NonEmptyString,
     key_file: Schema.NonEmptyString,
     retention_seconds: Schema.Int,
+    claude_plans: Schema.optionalKey(Schema.Record(Schema.String, PlanTier)),
     enabled_at: Schema.optionalKey(Schema.Int),
   })),
   auto_updates: Schema.optionalKey(Schema.Boolean),
@@ -106,6 +107,7 @@ export interface PendingUploadEntry extends Schema.Schema.Type<typeof PendingUpl
 
 export const ProxyCursor = Schema.Struct({
   checked_ms: Schema.Finite,
+  success: Schema.Record(Schema.String, Schema.Int),
   dropped_rows: Schema.optionalKey(Schema.Int),
   snapshots: Schema.Record(Schema.String, StoredQuotaAnchor),
   trailing: Schema.Record(Schema.String, Schema.Array(StoredTurnEvent)),

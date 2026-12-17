@@ -34,8 +34,8 @@ import {
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
 } from "./parsers/claude.ts";
-import { proxyUrl } from "./proxy.ts";
-import { assertPathNotCredential, resolveCliPaths, type CliPaths } from "./paths.ts";
+import { proxyUrl, checkProxyKeyFile } from "./proxy.ts";
+import { resolveCliPaths, type CliPaths } from "./paths.ts";
 import {
   acknowledgePendingUploads,
   collectionHealth,
@@ -633,7 +633,7 @@ function proxyStatus(config: CliConfig) {
   return config.proxy ? {
     enabled: true, local_scanning_skipped: ["codex", "claude"],
     retention_seconds: config.proxy.retention_seconds, sync_consumes_usage_queue: true,
-    claude_plan: config.plan_tiers.claude ?? null,
+    single_claude_fallback: config.plan_tiers.claude ?? null,
   } : { enabled: false };
 }
 
@@ -744,7 +744,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     args: {
       url: { type: "string", description: "Management API base URL" },
       "key-file": { type: "string", description: "File containing the management key" },
-      "retention-seconds": { type: "string", description: "Configured queue retention (900–3600, default 3600)" },
+      "retention-seconds": { type: "string", description: "Maximum poll gap in seconds (900–3600, default 3600)" },
     },
     run: async ctx => {
       const action = ctx.positionals[0] === "proxy" ? ctx.positionals[1] : ctx.positionals[0];
@@ -760,10 +760,9 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
         const retention = Number(ctx.values["retention-seconds"] ?? 3600);
         try {
           if (!file) throw new Error();
-          const url = proxyUrl(ctx.values.url ?? "http://127.0.0.1:8317/v0/management", retention);
+          const url = proxyUrl(ctx.values.url ?? "http://127.0.0.1:8317/v8/management", retention);
           const key_file = path.resolve(file);
-          assertPathNotCredential(key_file);
-          if (!(await stat(key_file)).isFile()) throw new Error();
+          await checkProxyKeyFile(key_file);
           next = { ...base, proxy: { url, key_file, retention_seconds: retention, enabled_at: Date.now() } };
         } catch {
           throw new Error("Specify --key-file, an HTTPS or loopback management URL and retention of 900–3600 seconds.");
