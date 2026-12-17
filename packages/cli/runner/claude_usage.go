@@ -28,10 +28,11 @@ type claudeStatus struct {
 	Plan         string `json:"planTier"`
 }
 
+// tier maps signed-in status to a plan. Team seats come back as "team" with
+// planTier "other" for both Standard and Premium, so they stay unmapped and
+// need an explicit claude_team_standard or claude_team_premium override.
 func (a claudeStatus) tier() string {
 	switch strings.ToLower(a.Subscription) {
-	case "team":
-		return "claude_max_100"
 	case "pro":
 		return "claude_pro_20"
 	case "ultra":

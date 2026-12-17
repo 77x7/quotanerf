@@ -53,12 +53,19 @@ const ClaudeStatus = Schema.fromJsonString(Schema.Struct({
   planTier: Schema.optionalKey(Schema.NullOr(Schema.String)),
 }));
 
-export function claudePlanFromStatus(text: string): PlanTier | undefined {
+function signedInSubscription(text: string) {
   const decoded = Schema.decodeUnknownOption(ClaudeStatus)(text);
   if (Option.isNone(decoded) || !decoded.value.loggedIn) return undefined;
-  const { subscriptionType, planTier } = decoded.value;
-  switch (subscriptionType?.toLowerCase()) {
-    case "team": return "claude_max_100";
+  return { subscription: decoded.value.subscriptionType?.toLowerCase(), planTier: decoded.value.planTier };
+}
+
+// Team seats report subscriptionType "team" with planTier "other" for both Standard
+// (1.25x Pro) and Premium (6.25x Pro), so Team stays unmapped. Users pick their seat
+// with an explicit claude_team_standard or claude_team_premium override instead.
+export function claudePlanFromStatus(text: string): PlanTier | undefined {
+  const status = signedInSubscription(text);
+  const planTier = status?.planTier;
+  switch (status?.subscription) {
     case "pro": return "claude_pro_20";
     case "ultra": return "claude_max_200";
     case "max":
@@ -105,14 +112,25 @@ export async function queryClaude(args: string[], timeout: number) {
   }
 }
 
-export async function detectClaudePlan(): Promise<PlanTier | undefined> {
+async function readClaudeStatus(): Promise<string | undefined> {
   try {
     const { stdout } = await queryClaude(["auth", "status", "--json"], 3000);
-    return claudePlanFromStatus(stdout);
+    return stdout;
   } catch {
     // Status can contain account details. Never log the response or subprocess error.
     return undefined;
   }
+}
+
+export async function detectClaudePlan(): Promise<PlanTier | undefined> {
+  const status = await readClaudeStatus();
+  return status === undefined ? undefined : claudePlanFromStatus(status);
+}
+
+/** True when the signed-in Claude account is on a Team seat, whose size status can't tell. */
+export async function detectClaudeTeam(): Promise<boolean> {
+  const status = await readClaudeStatus();
+  return status !== undefined && signedInSubscription(status)?.subscription === "team";
 }
 
 const ClaudeStatusLineWindow = Schema.Struct({

@@ -11,7 +11,7 @@ import (
 // implementations on the same input before reporting any memory measurements.
 var providerPlans = map[string][]string{
 	"codex":       {"plus_20", "pro_100", "pro_200", "pro_500"},
-	"claude":      {"claude_pro_20", "claude_max_100", "claude_max_200"},
+	"claude":      {"claude_pro_20", "claude_max_100", "claude_max_200", "claude_team_standard", "claude_team_premium"},
 	"antigravity": {"google_ai_pro_20", "google_ai_ultra_100", "google_ai_ultra_200"},
 }
 

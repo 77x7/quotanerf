@@ -140,6 +140,10 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
         ));
         expect(mismatch.status).toBe(400);
         expect(await mismatch.json()).toMatchObject({ error: "invalid_query" });
+        const team = await call(new Request(
+          `http://local/api/v1/dashboard/${chart}?provider=claude&plan_tier=claude_team_premium&window_type=5h`,
+        ));
+        expect(team.status).toBe(200);
       }
       const signingKey = generateKeyPairSync("ed25519").privateKey.export({format: "der",type:"pkcs8"}).toString("hex");
       const signed = ({body}: {body: string}, now = Date.now()) => new Request("http://local/api/v1/ingest", {

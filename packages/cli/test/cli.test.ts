@@ -1,5 +1,5 @@
 import { createDefaultConfig } from "../src/config.ts";
-import { claudePlanFromStatus, detectClaudePlan } from "../src/parsers/claude.ts";
+import { claudePlanFromStatus, detectClaudePlan, detectClaudeTeam } from "../src/parsers/claude.ts";
 import { generateKeyPairSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { copyFile, appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -475,7 +475,8 @@ describe("Harness detection", () => {
       const recovered = await status();
       expect(recovered.harnesses.claude).toBe("cli");
       expect(recovered.harness_notices.claude).toContain("npm launcher");
-      expect(await detectClaudePlan()).toBe("claude_max_100");
+      expect(await detectClaudePlan()).toBeUndefined();
+      expect(await detectClaudeTeam()).toBe(true);
     } finally {
       if (previousPath === undefined) delete process.env["PATH"];
       else process.env["PATH"] = previousPath;
@@ -537,13 +538,59 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
   it("only attributes known Claude subscriptions from signed-in status", () => {
     const plan = (subscriptionType: string, planTier = "other", loggedIn = true) =>
       claudePlanFromStatus(JSON.stringify({ loggedIn, subscriptionType, planTier }));
-    expect(plan("team")).toBe("claude_max_100");
+    expect(plan("team")).toBeUndefined();
+    expect(plan("Team", "other")).toBeUndefined();
     expect(plan("pro")).toBe("claude_pro_20");
     expect(plan("max", "max_5x")).toBe("claude_max_100");
     expect(plan("max", "max_20x")).toBe("claude_max_200");
     expect(plan("max")).toBeUndefined();
     expect(plan("team", "other", false)).toBeUndefined();
     expect(claudePlanFromStatus("invalid")).toBeUndefined();
+  });
+
+  it("asks Team accounts for an explicit seat instead of guessing one", async () => {
+    const homeDir = await makeTempWorkspace();
+    const paths = testPaths(homeDir);
+    await mkdir(paths.claudeProjectsDir, { recursive: true });
+    // A fake `claude` on PATH that reports a signed-in Team seat. Windows can't execFile a
+    // .cmd, so there it goes through the npm launcher beside claude.cmd, as real installs do.
+    const status = JSON.stringify({ loggedIn: true, subscriptionType: "team", planTier: "other" });
+    if (process.platform === "win32") {
+      const root = path.join(homeDir, "node_modules", "@anthropic-ai", "claude-code");
+      await mkdir(root, { recursive: true });
+      await writeFile(path.join(homeDir, "claude.cmd"), "@exit /b 1\r\n");
+      await writeFile(path.join(root, "cli-wrapper.cjs"),
+        `console.log(process.argv[2] === "--version" ? "2.1.348" : ${JSON.stringify(status)});`);
+    } else {
+      await writeFile(path.join(homeDir, "claude"),
+        `#!/bin/sh\n[ "$1" = --version ] && echo 2.1.348 || echo '${status}'\n`, { mode: 0o755 });
+    }
+    const previousPath = process.env["PATH"];
+    try {
+      process.env["PATH"] = homeDir;
+      expect(await detectClaudeTeam()).toBe(true);
+      expect(await detectClaudePlan()).toBeUndefined();
+
+      const unset = createBufferedIo();
+      await runCli(["share", "enable", "--skip-scheduler"], { paths, io: unset.io });
+      expect(unset.out).toContain(
+        "  npx -y quotanerf share enable --provider claude --tier claude_team_standard  (or claude_team_premium)",
+      );
+      expect(JSON.parse(await readFile(paths.configFile, "utf8")).plan_tiers.claude).toBeUndefined();
+
+      const chosen = createBufferedIo();
+      await runCli(["share", "enable", "--provider", "claude", "--tier", "claude_team_premium", "--skip-scheduler"], { paths, io: chosen.io });
+      expect(chosen.err).toEqual([]);
+      expect(JSON.parse(await readFile(paths.configFile, "utf8")).plan_tiers.claude).toBe("claude_team_premium");
+
+      // Once a seat is set, setup stops asking.
+      const again = createBufferedIo();
+      await runCli(["share", "enable", "--skip-scheduler"], { paths, io: again.io });
+      expect(again.out.join("\n")).not.toContain("Team seat");
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
   });
 
   it("enables sharing without prompting, keeps the status line and restores it on uninstall", async () => {

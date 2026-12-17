@@ -882,7 +882,7 @@ export function VariantStudio(props: StudioProps) {
                 {showTierPicker && (
                   <div className="qn-tier-strip mt-3 flex flex-wrap justify-center gap-2">
                     {getPlanTiersForProvider(selectedProvider)
-                      .filter((meta) => meta.tier !== "pro_500" || summaries.some((s) => s.plan_tier === "pro_500"))
+                      .filter((meta) => !meta.hiddenUntilData || summaries.some((s) => s.plan_tier === meta.tier))
                       .map((meta) => {
                       const row = providerRows.find((r) => r.plan_tier === meta.tier);
                       const sel = meta.tier === selectedTier;
@@ -1000,7 +1000,7 @@ export function VariantStudio(props: StudioProps) {
                       </div>
                       <div className="flex flex-col gap-0.5">
                         {getPlanTiersForProvider(provider)
-                          .filter((meta) => meta.tier !== "pro_500" || summaries.some((s) => s.plan_tier === "pro_500"))
+                          .filter((meta) => !meta.hiddenUntilData || summaries.some((s) => s.plan_tier === meta.tier))
                           .map((meta) => {
                           const row = summariesForWindow.find(
                             (s) => s.provider === provider && s.plan_tier === meta.tier,

@@ -12,6 +12,8 @@ export const PLAN_TIERS = [
   "claude_pro_20",
   "claude_max_100",
   "claude_max_200",
+  "claude_team_standard",
+  "claude_team_premium",
   "google_ai_pro_20",
   "google_ai_ultra_100",
   "google_ai_ultra_200",
@@ -24,16 +26,23 @@ export interface PlanTierMeta {
   readonly provider: Provider;
   readonly label: string;
   readonly monthlyUsd: number | null;
+  // Rare tiers stay out of the dashboard's tier lists until a report for them exists,
+  // so the default per-provider rows stay short.
+  readonly hiddenUntilData?: boolean;
 }
 
 export const PLAN_TIER_CATALOG: ReadonlyArray<PlanTierMeta> = [
   { tier: "plus_20", provider: "codex", label: "Codex Plus ($20)", monthlyUsd: 20 },
   { tier: "pro_100", provider: "codex", label: "Codex Pro ($100)", monthlyUsd: 100 },
   { tier: "pro_200", provider: "codex", label: "Codex Pro ($200)", monthlyUsd: 200 },
-  { tier: "pro_500", provider: "codex", label: "Codex Pro ($500)", monthlyUsd: 500 },
+  { tier: "pro_500", provider: "codex", label: "Codex Pro ($500)", monthlyUsd: 500, hiddenUntilData: true },
   { tier: "claude_pro_20", provider: "claude", label: "Claude Pro ($20)", monthlyUsd: 20 },
   { tier: "claude_max_100", provider: "claude", label: "Claude Max ($100)", monthlyUsd: 100 },
   { tier: "claude_max_200", provider: "claude", label: "Claude Ultra ($200)", monthlyUsd: 200 },
+  // Team seats have their own limits: Standard is 1.25x and Premium 6.25x an individual Pro plan.
+  // `claude auth status` reports both as "team", so these tiers come only from an explicit override.
+  { tier: "claude_team_standard", provider: "claude", label: "Claude Team Standard ($30)", monthlyUsd: 30, hiddenUntilData: true },
+  { tier: "claude_team_premium", provider: "claude", label: "Claude Team Premium ($150)", monthlyUsd: 150, hiddenUntilData: true },
   { tier: "google_ai_pro_20", provider: "antigravity", label: "Google AI Pro ($20)", monthlyUsd: 20 },
   { tier: "google_ai_ultra_100", provider: "antigravity", label: "Google AI Ultra ($100)", monthlyUsd: 100 },
   { tier: "google_ai_ultra_200", provider: "antigravity", label: "Google AI Ultra ($200)", monthlyUsd: 200 },

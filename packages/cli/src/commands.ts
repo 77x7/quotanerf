@@ -27,6 +27,7 @@ import {
 } from "./config.ts";
 import {
   detectClaudePlan,
+  detectClaudeTeam,
   installClaudeStatusLineHook,
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
@@ -413,6 +414,30 @@ async function maybeResolveAntigravityPlan(
 }
 
 /**
+ * Claude reports Team Standard and Team Premium seats the same way, and their limits
+ * differ fivefold, so Team accounts upload nothing until the user names their seat.
+ * Ask once during interactive setup; elsewhere print the command that sets it.
+ */
+async function maybeResolveClaudeTeamPlan(config: CliConfig, io: CliIo): Promise<CliConfig> {
+  if (config.plan_tiers.claude !== undefined || !await detectClaudeTeam()) return config;
+  if (!io.isTty) {
+    io.stdout("Claude reports a Team seat without its size. Set yours with:");
+    io.stdout("  npx -y quotanerf share enable --provider claude --tier claude_team_standard  (or claude_team_premium)");
+    return config;
+  }
+  const picked = await prompts.select<PlanTierType | "skip">({
+    message: "Claude reports a Team seat. Which seat do you have?",
+    options: [
+      { value: "claude_team_standard", label: "Claude Team Standard (1.25× Pro)" },
+      { value: "claude_team_premium", label: "Claude Team Premium (6.25× Pro)" },
+      { value: "skip", label: "Skip Claude Team for now" },
+    ],
+  });
+  if (prompts.isCancel(picked) || picked === "skip") return config;
+  return { ...config, plan_tiers: { ...config.plan_tiers, claude: picked } };
+}
+
+/**
  * Pi users without the Codex CLI have no Codex quota source, since Pi session logs
  * carry tokens but no rate limits. Offer once, interactively, to install the
  * read-only Pi extension that logs Codex rate-limit headers. A prior install or
@@ -505,6 +530,7 @@ async function runShareCommand(
   showHarnesses(io, detected);
   if (!options.provider && !options.tier) {
     enabled = await maybeResolveAntigravityPlan(paths, enabled, detected, io);
+    if (hasClaude(detected)) enabled = await maybeResolveClaudeTeamPlan(enabled, io);
   }
   if ((!options.provider || options.provider === "claude") && hasClaude(detected)) {
     enabled = await configureClaude(paths, enabled, io);

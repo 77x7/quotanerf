@@ -111,6 +111,40 @@ func TestPlanChangeBetweenScans(t *testing.T) {
 	}
 }
 
+func TestClaudeTeamNeedsExplicitTier(t *testing.T) {
+	for status, want := range map[claudeStatus]string{
+		{Subscription: "team", Plan: "other"}:  "",
+		{Subscription: "Team"}:                 "",
+		{Subscription: "pro"}:                  "claude_pro_20",
+		{Subscription: "ultra"}:                "claude_max_200",
+		{Subscription: "max", Plan: "max_5x"}:  "claude_max_100",
+		{Subscription: "max", Plan: "max_20x"}: "claude_max_200",
+		{Subscription: "max"}:                  "",
+	} {
+		if got := status.tier(); got != want {
+			t.Errorf("%+v.tier() = %q, want %q", status, got, want)
+		}
+	}
+	// A Team account reads quotas with no detected plan. Without an override
+	// nothing is reported; with one, reports carry the chosen Team tier.
+	for _, override := range []string{"", "claude_team_standard", "claude_team_premium"} {
+		var s State
+		c := Config{MachineID: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"}
+		if override != "" {
+			c.PlanTiers = map[string]string{"claude": override}
+		}
+		for i := range 3 {
+			s.settle(c, nil, []Quota{{Provider: "claude", WindowType: "5h", ResetsAtIso: "2026-12-15T19:00:00Z", TimestampMs: 1797343200000 + int64(i)*60000, TimestampIso: fmt.Sprintf("2026-12-15T14:0%d:00Z", i), UsedPercent: float64(i * 6)}})
+		}
+		if override == "" && len(s.PendingUploads) != 0 {
+			t.Fatalf("reported %d Team bursts without an override", len(s.PendingUploads))
+		}
+		if override != "" && (len(s.PendingUploads) == 0 || s.PendingUploads[0].Payload.PlanTier != override) {
+			t.Fatalf("override %s: %+v", override, s.PendingUploads)
+		}
+	}
+}
+
 func TestClaudeProbeOnboardingAndSpinnerStability(t *testing.T) {
 	screen := "Welcome to Claude Code v2.1.348\nChoose the text style that looks best with your terminal\n↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting"
 	if onboardingKey(screen) != "\r" {

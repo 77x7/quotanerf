@@ -14,6 +14,7 @@ import {
   filterMadOutliers,
   fitWeightedQuantileRegression,
   intervalsOverlap,
+  isPlanTierForProvider,
   serializeCanonicalTelemetryPayload,
   type QuotaObservation,
   type StoredBurst,
@@ -64,6 +65,17 @@ describe("TelemetryPayload strict allowlist", () => {
       const decoded = yield* decodeStrictTelemetryJson(JSON.stringify(payload));
       expect(decoded.provider).toBe("codex");
       expect(decoded.delta_pct).toBe(6.5);
+    }),
+  );
+
+  it.effect("accepts Claude Team seat tiers for the Claude provider only", () =>
+    Effect.gen(function* () {
+      for (const plan_tier of ["claude_team_standard", "claude_team_premium"] as const) {
+        const decoded = yield* decodeStrictTelemetryJson(JSON.stringify(makePayload({ provider: "claude", plan_tier })));
+        expect(decoded.plan_tier).toBe(plan_tier);
+        expect(isPlanTierForProvider("claude", plan_tier)).toBe(true);
+        expect(isPlanTierForProvider("codex", plan_tier)).toBe(false);
+      }
     }),
   );
 

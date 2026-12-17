@@ -18,6 +18,10 @@ export function shortTierLabel(tier: string): string {
       return "Max ($100)";
     case "claude_pro_20":
       return "Pro ($20)";
+    case "claude_team_premium":
+      return "Team Premium ($150)";
+    case "claude_team_standard":
+      return "Team Standard ($30)";
     case "pro_100":
       return "Pro ($100)";
     case "pro_500":
