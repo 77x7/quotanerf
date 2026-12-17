@@ -6,6 +6,7 @@ import { copyFile, appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile 
 import { configureAgyStatus } from "../src/parsers/antigravity.ts";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import { Option, Schema } from "effect";
 import { TelemetryBatchRequest } from "@quotanerf/shared";
@@ -14,9 +15,14 @@ import {
   buildSchedulerArtifacts,
   buildSettledBursts,
   installClaudeStatusLineHook,
+  installPiExtension,
+  OMP_SEEN_LIMIT,
+  OmpSeenStore,
   parseAgyUsageOutput,
+  parseOmpUsageOutput,
   pollAgyUsageCli,
   readState,
+  readStoredQuotaFile,
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
   resolveCliPaths,
@@ -27,6 +33,7 @@ import {
   scanClaudeLogs,
   scanCodexLogs,
   scanLocalProviders,
+  scanOmpLogs,
   STREAM_CHUNK_BYTES,
   writeConfig,
   writeSigningKey,
@@ -46,6 +53,7 @@ function testPaths(homeDir: string) {
     codexHome: path.join(homeDir, ".codex"),
     claudeConfigDir: path.join(homeDir, ".claude"),
     antigravityHome: path.join(homeDir, ".gemini", "antigravity-cli"),
+    piAgentDir: path.join(homeDir, ".pi", "agent"),
   });
 }
 
@@ -94,6 +102,169 @@ describe("Privacy guardrails", () => {
     expect(() => assertPathNotCredential("/home/dev/.claude.json")).toThrow(/Privacy violation/);
     expect(() => assertPathNotCredential("/home/dev/.gemini/antigravity-cli/antigravity-oauth-token")).toThrow(/Privacy violation/);
     expect(() => assertPathNotCredential("/home/dev/.codex/sessions/2026/12/15/rollout-abc.jsonl")).not.toThrow();
+    for (const name of ["agent.db", "agent.db-wal", "agent.db-shm"]) {
+      expect(() => assertPathNotCredential(`/home/dev/.omp/agent/${name}`)).toThrow(/Privacy violation/);
+    }
+    expect(() => assertPathNotCredential("/home/dev/.omp/agent/sessions/--x--/s1.jsonl")).not.toThrow();
+  });
+});
+
+/** The slice of Pi 0.73's extension API that the QuotaNerf Pi extension uses. */
+interface PiProviderResponse {
+  readonly type: "after_provider_response";
+  readonly status: number;
+  readonly headers: Readonly<Record<string, string>>;
+}
+type PiResponseHandler = (event: PiProviderResponse, ctx: { readonly model: { readonly provider: string } }) => void;
+interface PiExtensionModule {
+  readonly default: (pi: { readonly on: (name: string, handler: PiResponseHandler) => void }) => void;
+}
+
+describe("OMP openai-codex sessions", () => {
+  const codexTurn = JSON.stringify({ type: "message", id: "a1b2c3d4", parentId: null, timestamp: "2026-12-15T14:00:00.000Z", message: { role: "assistant", api: "openai-codex-responses", provider: "openai-codex", model: "gpt-5.3-codex", usage: { input: 1000, output: 500, cacheRead: 3000, cacheWrite: 0, reasoningTokens: 200, totalTokens: 4500 } } }) + "\n";
+  const byok = (id: string, provider: string) => JSON.stringify({ type: "message", id, parentId: null, timestamp: "2026-12-15T14:02:00.000Z", message: { role: "assistant", provider, model: "gpt-5.3-codex", usage: { input: 900, output: 90 } } }) + "\n";
+  const lines = JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: "2026-12-15T13:59:00.000Z", cwd: "/x" }) + "\n" +
+    codexTurn +
+    JSON.stringify({ type: "model_usage", id: "b1b2c3d4", parentId: "a1b2c3d4", timestamp: "2026-12-15T14:01:00.000Z", purpose: "title", api: "openai-codex-responses", provider: "openai-codex", model: "gpt-5.3-codex-mini", usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0 } }) + "\n" +
+    byok("c1", "openai") + byok("c2", "anthropic") + byok("c3", "antigravity-cli") +
+    // Imported Codex sessions: zero usage plus OMP's foreign_session_import marker.
+    JSON.stringify({ type: "message", id: "c4", parentId: null, timestamp: "2026-12-15T14:02:00.000Z", message: { role: "assistant", provider: "openai-codex", model: "gpt-5.3-codex", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } } }) + "\n" +
+    JSON.stringify({ type: "message", id: "c5", parentId: null, timestamp: "2026-12-15T14:02:00.000Z", message: { role: "toolResult", toolName: "task", provider: "openai-codex", details: { usage: { input: 900, output: 90 } } } }) + "\n" +
+    JSON.stringify({ type: "custom", customType: "foreign_session_import", id: "c6", parentId: null, timestamp: "2026-12-15T14:02:00.000Z", data: { source: "codex" } }) + "\n";
+
+  it("counts only openai-codex turns, splits reasoning out of output, and survives forks and rewrites", async () => {
+    const home = await makeTempWorkspace();
+    const sessions = path.join(home, ".omp", "agent", "sessions");
+    const main = path.join(sessions, "--x--", "2026-12-15T13-59-00-000Z_s1.jsonl");
+    await mkdir(path.join(sessions, "--x--", "2026-12-15T13-59-00-000Z_s1"), { recursive: true });
+    await writeFile(main, lines);
+    await writeFile(path.join(sessions, "--x--", "2026-12-15T13-59-00-000Z_s1", "0-task.jsonl"),
+      JSON.stringify({ type: "message", id: "d1", parentId: null, timestamp: "2026-12-15T14:03:00.000Z", message: { role: "assistant", provider: "openai-codex", model: "gpt-5.3-codex", usage: { input: 10, output: 20, cacheRead: 30, cacheWrite: 0 } } }) + "\n");
+    await writeFile(path.join(sessions, "--x--", "2026-12-15T14-10-00-000Z_s2.jsonl"), codexTurn);
+
+    const cursors = new Map();
+    const seen = new OmpSeenStore([], 0);
+    const first = await scanOmpLogs({ sessionDirs: [sessions], cursors, seen });
+    expect(first.turns).toHaveLength(3);
+    expect(first.turns.every((t) => t.provider === "codex")).toBe(true);
+    expect(first.turns.find((t) => t.timestamp_iso === "2026-12-15T14:00:00Z")).toMatchObject({
+      model: "gpt-5.3-codex", input_tokens: 1000, cached_tokens: 3000, output_tokens: 300, reasoning_tokens: 200, turns: 1,
+    });
+
+    // OMP rewrites files in place (here a longer first line shifts every offset).
+    await writeFile(main, JSON.stringify({ type: "title", v: 1, title: "a much longer title than before", pad: "          " }) + "\n" + lines +
+      JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "2026-12-15T14:20:00.000Z", message: { role: "assistant", provider: "openai-codex", model: "gpt-5.3-codex", usage: { input: 7, output: 0 } } }) + "\n");
+    const second = await scanOmpLogs({ sessionDirs: [sessions], cursors, seen });
+    expect(second.turns.map((t) => t.input_tokens)).toEqual([7]);
+    expect((await scanOmpLogs({ sessionDirs: [sessions], cursors, seen })).turns).toHaveLength(0);
+  });
+
+  it("bounds the seen set and skips entries at or below the floor", () => {
+    const seen = new OmpSeenStore([], 0);
+    for (let i = 0; i < OMP_SEEN_LIMIT + 10; i++) seen.add({ id: String(i), ts: OMP_SEEN_LIMIT + 10 - i });
+    seen.trim();
+    expect(seen.items).toHaveLength(OMP_SEEN_LIMIT);
+    expect(seen.floorMs).toBe(10);
+    expect(seen.add({ id: "old", ts: 10 })).toBe(false);
+    expect(seen.add({ id: "0", ts: OMP_SEEN_LIMIT + 10 })).toBe(false);
+    expect(seen.add({ id: "new", ts: 11 })).toBe(true);
+  });
+
+  it("parses omp usage --json plan windows for a single Codex account only", () => {
+    const sample = JSON.stringify({
+      generatedAt: 1797350400000,
+      reports: [
+        {
+          provider: "openai-codex", fetchedAt: 1797350400000,
+          limits: [
+            { id: "openai-codex:primary", label: "5 hours", scope: { provider: "openai-codex", windowId: "5h", shared: true }, window: { id: "5h", label: "5 hours", durationMs: 18000000, resetsAt: 1797361200000 }, amount: { used: 42, limit: 100, usedFraction: 0.42, unit: "percent" }, status: "ok" },
+            { id: "openai-codex:secondary", label: "7 days", scope: { provider: "openai-codex", windowId: "7d", shared: true }, window: { id: "7d", label: "7 days", durationMs: 604800000, resetsAt: 1797800000000 }, amount: { used: 13.5, limit: 100, usedFraction: 0.135, unit: "percent" } },
+            { id: "openai-codex:spark:primary", label: "5 hours (Spark)", scope: { provider: "openai-codex", windowId: "5h", tier: "spark" }, window: { id: "5h", durationMs: 18000000, resetsAt: 1797361200000 }, amount: { usedFraction: 0.9, unit: "percent" } },
+            { id: "openai-codex:spend-cap", label: "Spend cap", scope: { provider: "openai-codex", windowId: "spend-cap" }, window: { id: "spend-cap", label: "Spend cap" }, amount: { usedFraction: 0.5, unit: "credits" } },
+          ],
+          metadata: { planType: "pro", email: "x@example.com", accountId: "acct" },
+        },
+        { provider: "anthropic", fetchedAt: 1797350400000, limits: [], metadata: {} },
+      ],
+      accountsWithoutUsage: [], disabledCredentials: [], capacity: {},
+    });
+    expect(parseOmpUsageOutput(sample)).toEqual([
+      { provider: "codex", timestamp_ms: 1797350400000, timestamp_iso: "2026-12-15T16:00:00Z", window_type: "5h", used_percent: 42, resets_at_iso: "2026-12-15T19:00:00Z", detected_plan_tier: "pro_200" },
+      { provider: "codex", timestamp_ms: 1797350400000, timestamp_iso: "2026-12-15T16:00:00Z", window_type: "7d", used_percent: 13.5, resets_at_iso: "2026-12-20T20:53:20Z", detected_plan_tier: "pro_200" },
+    ]);
+    expect(parseOmpUsageOutput(sample.replace('"provider":"anthropic"', '"provider":"openai-codex"'))).toEqual([]);
+  });
+
+  it("uses an absolute PI_CONFIG_DIR as is and adds the Pi and default XDG session roots", async () => {
+    const home = await makeTempWorkspace();
+    const custom = path.join(await makeTempWorkspace(), "omp-config");
+    await mkdir(path.join(custom, "profiles", "work", "agent", "sessions"), { recursive: true });
+    const saved = { PI_CONFIG_DIR: process.env["PI_CONFIG_DIR"], PI_CODING_AGENT_DIR: process.env["PI_CODING_AGENT_DIR"], XDG_DATA_HOME: process.env["XDG_DATA_HOME"] };
+    try {
+      process.env["PI_CONFIG_DIR"] = custom;
+      delete process.env["PI_CODING_AGENT_DIR"];
+      delete process.env["XDG_DATA_HOME"];
+      const dirs = testPaths(home).agentSessionDirs;
+      expect(dirs).toEqual(expect.arrayContaining([
+        path.join(custom, "agent", "sessions"),
+        path.join(custom, "profiles", "work", "agent", "sessions"),
+        path.join(home, ".pi", "agent", "sessions"),
+      ]));
+      expect(dirs.includes(path.join(home, ".local", "share", "omp", "sessions"))).toBe(process.platform !== "win32");
+      expect(dirs.some((dir) => dir.startsWith(path.join(home, custom)))).toBe(false);
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  it("counts only openai-codex Pi turns", async () => {
+    const sessions = path.join(await makeTempWorkspace(), ".pi", "agent", "sessions");
+    await mkdir(path.join(sessions, "--x--"), { recursive: true });
+    // Pi 0.73 Usage has no reasoningTokens, so output stays whole.
+    await writeFile(path.join(sessions, "--x--", "2026-12-15T13-59-00-000Z_s1.jsonl"),
+      JSON.stringify({ type: "message", id: "p1", parentId: null, timestamp: "2026-12-15T14:00:00.000Z", message: { role: "assistant", api: "openai-codex-responses", provider: "openai-codex", model: "gpt-5.3-codex", usage: { input: 800, output: 120, cacheRead: 2000, cacheWrite: 0, totalTokens: 2920 } } }) + "\n" +
+      byok("p2", "openai") + byok("p3", "anthropic"));
+    const { turns } = await scanOmpLogs({ sessionDirs: [sessions], cursors: new Map(), seen: new OmpSeenStore([], 0) });
+    expect(turns).toEqual([expect.objectContaining({
+      provider: "codex", input_tokens: 800, cached_tokens: 2000, output_tokens: 120, reasoning_tokens: 0,
+    })]);
+  });
+
+  it("installs a Pi extension that logs only Codex rate-limit headers, and uninstall removes only it", async () => {
+    const paths = testPaths(await makeTempWorkspace());
+    await installPiExtension(paths.piExtensionFile, paths.piQuotaFile);
+    const other = path.join(path.dirname(paths.piExtensionFile), "other.js");
+    await writeFile(other, "export default () => {};\n");
+
+    // Load the extension as Pi does and fire after_provider_response.
+    const handlers: Array<PiResponseHandler> = [];
+    // SAFETY: piExtensionSource always emits `export default function quotanerf(pi)`.
+    const extension = await import(pathToFileURL(paths.piExtensionFile).href) as PiExtensionModule;
+    extension.default({ on: (name, handler) => name === "after_provider_response" && handlers.push(handler) });
+    const headers = {
+      "X-Codex-Primary-Used-Percent": "12.5", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": "1797361200",
+      "x-codex-secondary-used-percent": "40", "x-codex-secondary-window-minutes": "10080", "x-codex-secondary-reset-at": "1797800000",
+      authorization: "Bearer must-not-be-logged",
+    };
+    for (const handler of handlers) {
+      handler({ type: "after_provider_response", status: 200, headers }, { model: { provider: "anthropic" } });
+      handler({ type: "after_provider_response", status: 200, headers }, { model: { provider: "openai-codex" } });
+    }
+    const logged = await readFile(paths.piQuotaFile, "utf8");
+    expect(logged).not.toContain("must-not-be-logged");
+    expect(await readStoredQuotaFile("codex", paths.piQuotaFile)).toEqual([
+      expect.objectContaining({ provider: "codex", window_type: "5h", used_percent: 12.5, resets_at_iso: "2026-12-15T19:00:00Z" }),
+      expect.objectContaining({ provider: "codex", window_type: "7d", used_percent: 40, resets_at_iso: "2026-12-20T20:53:20Z" }),
+    ]);
+
+    const { io, out } = createBufferedIo();
+    await runCli(["uninstall", "--force"], { paths, io });
+    expect(out).toContain("Removed the QuotaNerf Pi extension.");
+    await expect(readFile(paths.piExtensionFile, "utf8")).rejects.toThrow();
+    expect(await readFile(other, "utf8")).toContain("export default");
   });
 });
 

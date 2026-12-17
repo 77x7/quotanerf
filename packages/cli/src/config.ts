@@ -56,6 +56,13 @@ export const ClaudeMessageWatermark = Schema.Struct({
 });
 export interface ClaudeMessageWatermark extends Schema.Schema.Type<typeof ClaudeMessageWatermark> {}
 
+/** One counted OMP session entry; see OmpSeenStore in parsers/omp.ts. */
+export const OmpMark = Schema.Struct({
+  id: Schema.NonEmptyString,
+  ts: Schema.Finite,
+});
+export interface OmpMark extends Schema.Schema.Type<typeof OmpMark> {}
+
 export const StoredQuotaAnchor = Schema.Struct({
   provider: Provider,
   timestamp_ms: Schema.Finite,
@@ -97,6 +104,8 @@ export const CliState = Schema.Struct({
   version: Schema.Literal(1),
   cursors: Schema.Array(FileCursor),
   claude_watermarks: Schema.Array(ClaudeMessageWatermark),
+  omp_seen: Schema.optionalKey(Schema.Array(OmpMark)),
+  omp_floor_ms: Schema.optionalKey(Schema.Finite),
   emitted_burst_keys: Schema.Array(Schema.String),
   pending_anchors: Schema.Array(StoredQuotaAnchor),
   pending_turns: Schema.Array(StoredTurnEvent),

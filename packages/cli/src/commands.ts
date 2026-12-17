@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from "node:crypto";
 import { spawn } from "node:child_process";
-import { readFile, rm } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { text as readStreamText } from "node:stream/consumers";
 import * as prompts from "@clack/prompts";
@@ -41,6 +41,7 @@ import {
   summarizeLocalStats,
 } from "./scanner.ts";
 import { configureAgyStatus } from "./parsers/antigravity.ts";
+import { installPiExtension, removePiExtension } from "./parsers/omp.ts";
 import { installScheduledRunner, resolveSchedulerInvocation, uninstallScheduledRunner } from "./scheduler.ts";
 
 export interface CliIo {
@@ -248,12 +249,13 @@ async function runInitCommand(
 async function runSyncCommand(
   paths: CliPaths,
   io: CliIo,
-  options: { readonly dryRun: boolean; readonly pollAgy: boolean; readonly json: boolean },
+  options: { readonly dryRun: boolean; readonly pollAgy: boolean; readonly pollOmp: boolean; readonly json: boolean },
 ): Promise<void> {
   const scan = await scanLocalProviders({
     paths,
     dryRun: options.dryRun,
     pollAgy: options.pollAgy,
+    pollOmp: options.pollOmp,
   });
   const pendingEntries = options.dryRun
     ? scan.bursts.map((b) => ({ key: b.key, payload: b.payload }))
@@ -410,6 +412,30 @@ async function maybeResolveAntigravityPlan(
   };
 }
 
+/**
+ * Pi users without the Codex CLI have no Codex quota source, since Pi session logs
+ * carry tokens but no rate limits. Offer once, interactively, to install the
+ * read-only Pi extension that logs Codex rate-limit headers. A prior install or
+ * decline leaves nothing to ask: the file exists, or the user can rerun setup.
+ */
+async function maybeOfferPiExtension(paths: CliPaths, detected: readonly DetectedProviderCli[], io: CliIo, provider?: string) {
+  if (!io.isTty || (provider !== undefined && provider !== "codex")) return;
+  if (detected.some(d => d.provider === "codex" && d.source === "cli")) return;
+  if (!await stat(paths.piAgentDir).then(s => s.isDirectory(), () => false)) return;
+  if (await stat(paths.piExtensionFile).then(() => true, () => false)) return;
+  const accepted = await prompts.confirm({
+    message: "Pi found without the Codex CLI. Install a small Pi extension that logs only Codex rate-limit percentages for QuotaNerf?",
+    initialValue: true,
+  });
+  if (accepted !== true) return;
+  try {
+    await installPiExtension(paths.piExtensionFile, paths.piQuotaFile);
+    io.stdout(`Installed ${paths.piExtensionFile}. Restart Pi to load it.`);
+  } catch {
+    io.stderr("Couldn’t install the Pi extension. Check that Pi’s extensions folder is writable.");
+  }
+}
+
 async function runShareCommand(
   paths: CliPaths,
   io: CliIo,
@@ -483,6 +509,7 @@ async function runShareCommand(
   if ((!options.provider || options.provider === "claude") && hasClaude(detected)) {
     enabled = await configureClaude(paths, enabled, io);
   }
+  await maybeOfferPiExtension(paths, detected, io, options.provider);
   const schedulerInstalled = await configureChecks(paths, enabled, !options.skipScheduler, detected, io);
 
   io.stdout("Community sharing enabled.");
@@ -548,6 +575,11 @@ async function runUninstallCommand(
     paths.claudeSettingsFile,
     config.claude_original_statusline,
   );
+  const removedPiExtension = await removePiExtension(paths.piExtensionFile)
+    .catch(() => {
+      io.stderr(`Couldn’t remove ${paths.piExtensionFile}. Delete it by hand.`);
+      return false;
+    });
   await clearSigningKey(paths);
   await rm(paths.configDir, { recursive: true, force: true });
   await rm(paths.dataDir, { recursive: true, force: true });
@@ -555,6 +587,9 @@ async function runUninstallCommand(
   io.stdout("QuotaNerf uninstalled cleanly.");
   if (restoredClaude) {
     io.stdout("Restored ~/.claude/settings.json statusLine setting.");
+  }
+  if (removedPiExtension) {
+    io.stdout("Removed the QuotaNerf Pi extension.");
   }
 }
 
@@ -628,6 +663,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     args: {
       "dry-run": { type: "boolean", description: "Do not persist cursors or upload" },
       "no-poll-agy": { type: "boolean", description: "Skip running `agy usage --json` during sync" },
+      "no-poll-omp": { type: "boolean", description: "Skip running `omp usage --json` during sync" },
       json: { type: "boolean", description: "Output machine-readable JSON" },
     },
     run: async (ctx) => {
@@ -636,6 +672,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
         dryRun,
         // Real scheduled syncs automatically collect Antigravity usage snapshots; dry-run stays non-polling.
         pollAgy: !dryRun && ctx.values["no-poll-agy"] !== true,
+        pollOmp: !dryRun && ctx.values["no-poll-omp"] !== true,
         json: ctx.values.json === true,
       });
     },

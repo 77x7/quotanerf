@@ -25,17 +25,22 @@ var (
 )
 
 // scan incrementally collects new token turns, quota snapshots, and detected plan
-// tiers across Codex, Claude Code, and Antigravity logs, mutating state.Cursors
-// and state.ClaudeWatermarks in place.
+// tiers across Codex, Claude Code, OMP, Pi, and Antigravity logs, mutating
+// state.Cursors, state.ClaudeWatermarks, and the OMP dedupe state in place.
 func scan(p Paths, state *State) ([]Turn, []Quota, map[string]string, error) {
 	var initCursors []Cursor
 	var initWatermarks []Watermark
+	var initOmpSeen []OmpMark
+	var initOmpFloor int64
 	if state != nil {
 		initCursors = state.Cursors
 		initWatermarks = state.ClaudeWatermarks
+		initOmpSeen = state.OmpSeen
+		initOmpFloor = state.OmpFloorMs
 	}
 	cursors := newCursorStore(initCursors)
 	watermarks := newWatermarkStore(initWatermarks)
+	ompSeen := newOmpSeenStore(initOmpSeen, initOmpFloor)
 
 	chunkBuf := make([]byte, streamChunkBytes)
 
@@ -51,6 +56,24 @@ func scan(p Paths, state *State) ([]Turn, []Quota, map[string]string, error) {
 	quotas = append(quotas, codexQuotas...)
 	if codexPlan != "" {
 		plans["codex"] = codexPlan
+	}
+
+	// OMP and Pi openai-codex turns, `omp usage` windows, and the Pi extension's
+	// rate-limit log all join the codex stream.
+	if err := pollOmpUsageCli(p.OmpQuotaFile); err != nil {
+		return nil, nil, nil, err
+	}
+	ompTurns, err := scanOmpLogs(p.AgentSessionDirs, cursors, ompSeen, chunkBuf)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	turns = append(turns, ompTurns...)
+	for _, quotaFile := range []string{p.OmpQuotaFile, p.PiQuotaFile} {
+		agentQuotas, err := readStoredQuotaFile("codex", quotaFile, cursors, chunkBuf)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		quotas = append(quotas, agentQuotas...)
 	}
 
 	claudeTurns, claudeQuotas, err := scanClaudeLogs(p.ClaudeProjectsDir, p.ClaudeQuotaFile, cursors, watermarks, chunkBuf)
@@ -73,6 +96,8 @@ func scan(p Paths, state *State) ([]Turn, []Quota, map[string]string, error) {
 	if state != nil {
 		state.Cursors = cursors.items
 		state.ClaudeWatermarks = watermarks.items
+		state.OmpSeen = ompSeen.items
+		state.OmpFloorMs = ompSeen.floorMs
 	}
 	return turns, quotas, plans, nil
 }
@@ -343,7 +368,7 @@ type storedQuotaLine struct {
 }
 
 // readStoredQuotaFile incrementally parses QuotaNerf's local quota JSONL log for
-// Claude Code or Antigravity and advances its byte cursor when complete lines are read.
+// Claude Code, Antigravity, OMP, or Pi and advances its byte cursor when complete lines are read.
 func readStoredQuotaFile(provider, quotaFilePath string, cursors *cursorStore, chunkBuf []byte) ([]Quota, error) {
 	if quotaFilePath == "" {
 		return nil, nil

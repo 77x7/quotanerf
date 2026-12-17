@@ -9,3 +9,4 @@ export * from "./parsers/types.ts";
 export * from "./parsers/codex.ts";
 export * from "./parsers/claude.ts";
 export * from "./parsers/antigravity.ts";
+export * from "./parsers/omp.ts";

@@ -12,6 +12,8 @@ import (
 type Paths struct {
 	HomeDir                                                                                                                  string
 	CodexSessionsDir, ClaudeProjectsDir, ClaudeQuotaFile, AntigravityBrainDir, AntigravitySettingsFile, AntigravityQuotaFile string
+	AgentSessionDirs                                                                                                         []string
+	OmpQuotaFile, PiQuotaFile                                                                                                string
 }
 
 type Cursor struct {
@@ -95,6 +97,8 @@ type State struct {
 	Version          int              `json:"version"`
 	Cursors          []Cursor         `json:"cursors"`
 	ClaudeWatermarks []Watermark      `json:"claude_watermarks"`
+	OmpSeen          []OmpMark        `json:"omp_seen,omitempty"`
+	OmpFloorMs       int64            `json:"omp_floor_ms,omitempty"`
 	EmittedBurstKeys []string         `json:"emitted_burst_keys"`
 	PendingAnchors   []Quota          `json:"pending_anchors"`
 	PendingTurns     []Turn           `json:"pending_turns"`
@@ -111,7 +115,7 @@ type Config struct {
 	PlanTiers      map[string]string `json:"plan_tiers"`
 }
 
-var forbidden = regexp.MustCompile(`(?i)^(auth\.json$|\.credentials\.json$|\.claude\.json$|credentials\.json$|antigravity-oauth-token$|oauth[_-]?token|\.netrc$)`)
+var forbidden = regexp.MustCompile(`(?i)^(auth\.json$|\.credentials\.json$|\.claude\.json$|credentials\.json$|antigravity-oauth-token$|oauth[_-]?token|\.netrc$|agent\.db(-wal|-shm)?$)`)
 
 func safePath(path string) error {
 	if forbidden.MatchString(filepath.Base(path)) {

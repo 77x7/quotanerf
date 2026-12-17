@@ -79,6 +79,12 @@ func TestNoCredentialReads(t *testing.T) {
 	if safePath(target) == nil {
 		t.Fatal("accepted credential file")
 	}
+	// OMP keeps OAuth tokens in agent.db (SQLite, with WAL side files).
+	for _, name := range []string{"agent.db", "agent.db-wal", "agent.db-shm"} {
+		if safePath(filepath.Join(dir, name)) == nil {
+			t.Fatalf("accepted OMP credential store %s", name)
+		}
+	}
 	link := filepath.Join(dir, "log.jsonl")
 	if err := os.Symlink(target, link); err != nil {
 		t.Skip(err)

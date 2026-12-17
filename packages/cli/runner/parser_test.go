@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -473,7 +474,7 @@ func TestScanAntigravityDedupeSettingsAndAgyPolling(t *testing.T) {
 	mustWriteFile(t, filepath.Join(convLogs, "transcript_full.jsonl"), stepLine)
 	mustWriteFile(t, filepath.Join(convLogs, "transcript.jsonl"), stepLine)
 
-	if err := appendAgyQuotas(p.AntigravityQuotaFile, parsed); err != nil {
+	if err := appendQuotaLog(p.AntigravityQuotaFile, parsed); err != nil {
 		t.Fatal(err)
 	}
 	state := &State{Version: 1}
@@ -599,5 +600,174 @@ func TestScanSettleValidReportAndLowMemory(t *testing.T) {
 	}
 	if rep.DeltaPct != 7 || rep.DeltaInputTokens != 10000 || rep.DeltaCachedTokens != 15000 || rep.DeltaOutputTokens != 800 || rep.DeltaReasoningTokens != 400 || rep.PlanTier != "pro_200" {
 		t.Fatalf("unexpected settled report: %+v", rep)
+	}
+}
+
+func TestScanOmpCodexTurnsOnly(t *testing.T) {
+	t.Setenv("PATH", "")
+	root := t.TempDir()
+	p := emptyTestPaths(root)
+	sessions := filepath.Join(root, "omp", "agent", "sessions")
+	p.AgentSessionDirs = []string{sessions}
+	p.OmpQuotaFile = filepath.Join(root, "data", "quota-omp.jsonl")
+
+	codexTurn := `{"type":"message","id":"a1b2c3d4","parentId":null,"timestamp":"2026-12-15T14:00:00.000Z","message":{"role":"assistant","api":"openai-codex-responses","provider":"openai-codex","model":"gpt-5.3-codex","usage":{"input":1000,"output":500,"cacheRead":3000,"cacheWrite":0,"reasoningTokens":200,"totalTokens":4500}}}` + "\n"
+	lines := `{"type":"session","version":3,"id":"s1","timestamp":"2026-12-15T13:59:00.000Z","cwd":"/x"}` + "\n" +
+		codexTurn +
+		`{"type":"model_usage","id":"b1b2c3d4","parentId":"a1b2c3d4","timestamp":"2026-12-15T14:01:00.000Z","purpose":"title","api":"openai-codex-responses","provider":"openai-codex","model":"gpt-5.3-codex-mini","usage":{"input":50,"output":10,"cacheRead":0,"cacheWrite":0}}` + "\n" +
+		`{"type":"message","id":"c1","parentId":null,"timestamp":"2026-12-15T14:02:00.000Z","message":{"role":"assistant","provider":"openai","model":"gpt-5.3-codex","usage":{"input":900,"output":90}}}` + "\n" +
+		`{"type":"message","id":"c2","parentId":null,"timestamp":"2026-12-15T14:02:00.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-fable-5-2","usage":{"input":900,"output":90}}}` + "\n" +
+		`{"type":"message","id":"c3","parentId":null,"timestamp":"2026-12-15T14:02:00.000Z","message":{"role":"assistant","provider":"antigravity-cli","model":"gemini-4-neon","usage":{"input":900,"output":90}}}` + "\n" +
+		`{"type":"message","id":"c4","parentId":null,"timestamp":"2026-12-15T14:02:00.000Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.3-codex","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0}}}` + "\n" +
+		`{"type":"message","id":"c5","parentId":null,"timestamp":"2026-12-15T14:02:00.000Z","message":{"role":"toolResult","toolName":"task","provider":"openai-codex","details":{"usage":{"input":900,"output":90}}}}` + "\n" +
+		`{"type":"custom","customType":"foreign_session_import","id":"c6","parentId":null,"timestamp":"2026-12-15T14:02:00.000Z","data":{"source":"codex"}}` + "\n"
+	main := filepath.Join(sessions, "--x--", "2026-12-15T13-59-00-000Z_s1.jsonl")
+	mustWriteFile(t, main, lines)
+	// Subagent sessions sit in the session's artifact folder; forks copy entries verbatim.
+	mustWriteFile(t, filepath.Join(sessions, "--x--", "2026-12-15T13-59-00-000Z_s1", "0-task.jsonl"),
+		`{"type":"message","id":"d1","parentId":null,"timestamp":"2026-12-15T14:03:00.000Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.3-codex","usage":{"input":10,"output":20,"cacheRead":30,"cacheWrite":0}}}`+"\n")
+	mustWriteFile(t, filepath.Join(sessions, "--x--", "2026-12-15T14-10-00-000Z_s2.jsonl"), codexTurn)
+
+	state := &State{Version: 1}
+	turns, _, _, err := scan(p, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 3 {
+		t.Fatalf("expected 3 openai-codex turns, got %d: %+v", len(turns), turns)
+	}
+	var first Turn
+	for _, turn := range turns {
+		if turn.Provider != "codex" {
+			t.Fatalf("OMP turn must feed the codex stream: %+v", turn)
+		}
+		if turn.TimestampIso == "2026-12-15T14:00:00Z" {
+			first = turn
+		}
+	}
+	if first.InputTokens != 1000 || first.CachedTokens != 3000 || first.OutputTokens != 300 || first.ReasoningTokens != 200 || first.Model != "gpt-5.3-codex" {
+		t.Fatalf("reasoning must be split out of output: %+v", first)
+	}
+
+	// OMP rewrites files in place (here a longer first line shifts every offset).
+	// Only the newly appended entry may count.
+	rewritten := `{"type":"title","v":1,"title":"a much longer title than before","pad":"          "}` + "\n" + lines +
+		`{"type":"message","id":"e1","parentId":null,"timestamp":"2026-12-15T14:20:00.000Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.3-codex","usage":{"input":7,"output":0}}}` + "\n"
+	mustWriteFile(t, main, rewritten)
+	turns, _, _, err = scan(p, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 1 || turns[0].InputTokens != 7 {
+		t.Fatalf("rewrite must only add the new entry, got %+v", turns)
+	}
+	if turns, _, _, _ = scan(p, state); len(turns) != 0 {
+		t.Fatalf("rescan recounted %d turns", len(turns))
+	}
+}
+
+func TestAgentSessionDirs(t *testing.T) {
+	home := t.TempDir()
+	custom := filepath.Join(t.TempDir(), "omp-config")
+	mustWriteFile(t, filepath.Join(custom, "profiles", "work", "agent", "sessions", "x.jsonl"), "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("PI_CONFIG_DIR", custom)
+	got := agentSessionDirs(home)
+	want := []string{
+		filepath.Join(custom, "agent", "sessions"),
+		filepath.Join(custom, "profiles", "work", "agent", "sessions"),
+		filepath.Join(home, ".pi", "agent", "sessions"),
+	}
+	if runtime.GOOS != "windows" {
+		want = append(want, filepath.Join(home, ".local", "share", "omp", "sessions"))
+	}
+	for _, dir := range want {
+		if !slices.Contains(got, dir) {
+			t.Fatalf("missing %s in %v", dir, got)
+		}
+	}
+	if slices.ContainsFunc(got, func(dir string) bool { return strings.HasPrefix(dir, filepath.Join(home, custom)) }) {
+		t.Fatalf("absolute PI_CONFIG_DIR was joined onto home: %v", got)
+	}
+
+	t.Setenv("PI_CONFIG_DIR", "")
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(home, "shared-agent"))
+	if got := agentSessionDirs(home); !slices.Contains(got, filepath.Join(home, "shared-agent", "sessions")) ||
+		slices.Contains(got, filepath.Join(home, ".pi", "agent", "sessions")) {
+		t.Fatalf("PI_CODING_AGENT_DIR must replace both default agent dirs: %v", got)
+	}
+}
+
+func TestScanPiCodexTurnsAndQuota(t *testing.T) {
+	t.Setenv("PATH", "")
+	root := t.TempDir()
+	p := emptyTestPaths(root)
+	sessions := filepath.Join(root, ".pi", "agent", "sessions")
+	p.AgentSessionDirs = []string{sessions}
+	p.PiQuotaFile = filepath.Join(root, "data", "quota-pi.jsonl")
+	// Pi 0.73 session entries: Usage has no reasoningTokens, so output stays whole.
+	mustWriteFile(t, filepath.Join(sessions, "--x--", "2026-12-15T13-59-00-000Z_s1.jsonl"),
+		`{"type":"session","version":3,"id":"s1","timestamp":"2026-12-15T13:59:00.000Z","cwd":"/x"}`+"\n"+
+			`{"type":"message","id":"p1","parentId":null,"timestamp":"2026-12-15T14:00:00.000Z","message":{"role":"assistant","api":"openai-codex-responses","provider":"openai-codex","model":"gpt-5.3-codex","usage":{"input":800,"output":120,"cacheRead":2000,"cacheWrite":0,"totalTokens":2920}}}`+"\n"+
+			`{"type":"message","id":"p2","parentId":"p1","timestamp":"2026-12-15T14:01:00.000Z","message":{"role":"assistant","provider":"openai","model":"gpt-5.3-codex","usage":{"input":900,"output":90,"cacheRead":0,"cacheWrite":0}}}`+"\n"+
+			`{"type":"message","id":"p3","parentId":"p2","timestamp":"2026-12-15T14:02:00.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-fable-5-2","usage":{"input":900,"output":90,"cacheRead":0,"cacheWrite":0}}}`+"\n")
+	mustWriteFile(t, p.PiQuotaFile, `{"ts":"2026-12-15T14:00:05Z","window_type":"5h","used_percent":12.5,"resets_at":"2026-12-15T19:00:00Z"}`+"\n")
+
+	turns, quotas, _, err := scan(p, &State{Version: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 1 || turns[0].Provider != "codex" || turns[0].InputTokens != 800 || turns[0].CachedTokens != 2000 || turns[0].OutputTokens != 120 || turns[0].ReasoningTokens != 0 {
+		t.Fatalf("only the openai-codex Pi turn may count: %+v", turns)
+	}
+	if len(quotas) != 1 || quotas[0].Provider != "codex" || quotas[0].WindowType != "5h" || quotas[0].UsedPercent != 12.5 {
+		t.Fatalf("quota-pi.jsonl must join the codex quota stream: %+v", quotas)
+	}
+}
+
+func TestOmpSeenStoreFloor(t *testing.T) {
+	s := newOmpSeenStore(nil, 0)
+	for i := range ompSeenLimit + 10 {
+		s.add(OmpMark{ID: fmt.Sprint(i), TimestampMs: int64(ompSeenLimit + 10 - i)})
+	}
+	s.trim()
+	if len(s.items) != ompSeenLimit || s.floorMs != 10 {
+		t.Fatalf("kept %d marks with floor %d", len(s.items), s.floorMs)
+	}
+	if s.add(OmpMark{ID: "old", TimestampMs: 10}) || s.add(OmpMark{ID: "0", TimestampMs: ompSeenLimit + 10}) || !s.add(OmpMark{ID: "new", TimestampMs: 11}) {
+		t.Fatal("floor or dedupe broken")
+	}
+}
+
+func TestParseOmpUsageOutput(t *testing.T) {
+	sample := `{"generatedAt":1797350400000,"reports":[{"provider":"openai-codex","fetchedAt":1797350400000,"limits":[
+		{"id":"openai-codex:primary","label":"5 hours","scope":{"provider":"openai-codex","windowId":"5h","shared":true},"window":{"id":"5h","label":"5 hours","durationMs":18000000,"resetsAt":1797361200000},"amount":{"used":42,"limit":100,"usedFraction":0.42,"unit":"percent"},"status":"ok"},
+		{"id":"openai-codex:secondary","label":"7 days","scope":{"provider":"openai-codex","windowId":"7d","shared":true},"window":{"id":"7d","label":"7 days","durationMs":604800000,"resetsAt":1797800000000},"amount":{"used":13.5,"limit":100,"usedFraction":0.135,"unit":"percent"}},
+		{"id":"openai-codex:spark:primary","label":"5 hours (Spark)","scope":{"provider":"openai-codex","windowId":"5h","tier":"spark"},"window":{"id":"5h","durationMs":18000000,"resetsAt":1797361200000},"amount":{"usedFraction":0.9,"unit":"percent"}},
+		{"id":"openai-codex:spend-cap","label":"Spend cap","scope":{"provider":"openai-codex","windowId":"spend-cap"},"window":{"id":"spend-cap","label":"Spend cap"},"amount":{"usedFraction":0.5,"unit":"credits"}}
+	],"metadata":{"planType":"pro","email":"x@example.com","accountId":"acct"}},
+	{"provider":"anthropic","fetchedAt":1797350400000,"limits":[],"metadata":{}}],"accountsWithoutUsage":[],"disabledCredentials":[],"capacity":{}}`
+	got := parseOmpUsageOutput([]byte(sample))
+	if len(got) != 2 || got[0].WindowType != "5h" || got[0].UsedPercent != 42 || got[0].DetectedPlanTier != "pro_200" ||
+		got[0].ResetsAtIso != "2026-12-15T19:00:00Z" || got[0].TimestampIso != "2026-12-15T16:00:00Z" ||
+		got[1].WindowType != "7d" || got[1].UsedPercent != 13.5 || got[0].Provider != "codex" {
+		t.Fatalf("unexpected omp quotas: %+v", got)
+	}
+	twoAccounts := strings.Replace(sample, `{"provider":"anthropic"`, `{"provider":"openai-codex"`, 1)
+	if parseOmpUsageOutput([]byte(twoAccounts)) != nil {
+		t.Fatal("several Codex accounts must not record quotas")
+	}
+
+	root := t.TempDir()
+	p := emptyTestPaths(root)
+	p.OmpQuotaFile = filepath.Join(root, "data", "quota-omp.jsonl")
+	t.Setenv("PATH", "")
+	if err := appendQuotaLog(p.OmpQuotaFile, got); err != nil {
+		t.Fatal(err)
+	}
+	_, quotas, _, err := scan(p, &State{Version: 1})
+	if err != nil || len(quotas) != 2 || quotas[0].Provider != "codex" || quotas[0].DetectedPlanTier != "pro_200" {
+		t.Fatalf("stored omp quotas not read back as codex: %v %+v", err, quotas)
 	}
 }

@@ -607,10 +607,11 @@ func pollAgyUsageCli(quotaFilePath string) error {
 			}
 		}
 	}
-	return appendAgyQuotas(quotaFilePath, quotas)
+	return appendQuotaLog(quotaFilePath, quotas)
 }
 
-func appendAgyQuotas(quotaFilePath string, snapshots []Quota) error {
+// appendQuotaLog appends polled quota windows (agy or omp) to a QuotaNerf quota log.
+func appendQuotaLog(quotaFilePath string, snapshots []Quota) error {
 	if len(snapshots) == 0 {
 		return nil
 	}

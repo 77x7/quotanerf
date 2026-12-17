@@ -82,7 +82,7 @@ const CodexLine = Schema.Struct({
 
 const CodexLineJson = Schema.fromJsonString(CodexLine);
 
-function mapCodexPlanType(raw: string | null | undefined): PlanTier | undefined {
+export function mapCodexPlanType(raw: string | null | undefined): PlanTier | undefined {
   switch (raw?.trim().toLowerCase()) {
     case "pro_lite":
     case "pro-lite":
@@ -110,7 +110,7 @@ function mapCodexPlanType(raw: string | null | undefined): PlanTier | undefined 
  * Identify 5h vs 7d windows strictly by window_minutes, never by primary/secondary
  * position (Codex Pro accounts report 7d in primary).
  */
-function classifyWindowMinutes(windowMinutes: number): WindowType | null {
+export function classifyWindowMinutes(windowMinutes: number): WindowType | null {
   if (windowMinutes > 0 && windowMinutes <= 360) return "5h";
   if (windowMinutes >= 1440) return "7d";
   return null;

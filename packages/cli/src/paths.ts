@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -15,6 +15,8 @@ const FORBIDDEN_CREDENTIAL_PATTERNS: ReadonlyArray<RegExp> = [
   /(?:^|[\\/])antigravity-oauth-token$/i,
   /(?:^|[\\/])oauth[_-]?token/i,
   /(?:^|[\\/])\.netrc$/i,
+  // OMP keeps OAuth tokens in agent.db (SQLite, with WAL side files).
+  /(?:^|[\\/])agent\.db(?:-wal|-shm)?$/i,
 ];
 
 export interface CliPaths {
@@ -27,6 +29,13 @@ export interface CliPaths {
   readonly sentLogFile: string;
   readonly claudeQuotaFile: string;
   readonly antigravityQuotaFile: string;
+  readonly ompQuotaFile: string;
+  /** Written by the optional Pi extension (see parsers/omp.ts piExtensionSource). */
+  readonly piQuotaFile: string;
+  /** OMP and Pi session roots. */
+  readonly agentSessionDirs: ReadonlyArray<string>;
+  readonly piAgentDir: string;
+  readonly piExtensionFile: string;
   readonly codexSessionsDir: string;
   readonly claudeConfigDir: string;
   readonly claudeProjectsDir: string;
@@ -43,12 +52,49 @@ export interface PathOverrides {
   readonly codexHome?: string;
   readonly claudeConfigDir?: string;
   readonly antigravityHome?: string;
+  readonly piAgentDir?: string;
 }
 
 function firstDefined(a: string | undefined, b: string | undefined, fallback: string): string {
   if (a !== undefined && a.length > 0) return a;
   if (b !== undefined && b.length > 0) return b;
   return fallback;
+}
+
+/** Subfolders of every named profile under base, e.g. base/profiles/work/...rest. */
+function profileDirs(base: string, ...rest: ReadonlyArray<string>): ReadonlyArray<string> {
+  try {
+    return readdirSync(path.join(base, "profiles")).map((name) => path.join(base, "profiles", name, ...rest));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Every OMP and Pi session root. OMP is a Pi fork and both write the same session
+ * entry format, so one parser and one dedupe set serve both. OMP roots: the
+ * default agent dir (or PI_CODING_AGENT_DIR), named profiles, and the XDG data
+ * layout that `omp config init-xdg` migrates to. Mirrors agentSessionDirs in
+ * runner/parser_omp.go.
+ */
+function agentSessionDirs(homeDir: string, piAgentDir: string): ReadonlyArray<string> {
+  const configDir = firstDefined(process.env["PI_CONFIG_DIR"], undefined, ".omp");
+  const root = path.isAbsolute(configDir) ? configDir : path.join(homeDir, configDir);
+  const dirs = [
+    path.join(firstDefined(process.env["PI_CODING_AGENT_DIR"], undefined, path.join(root, "agent")), "sessions"),
+    path.join(piAgentDir, "sessions"),
+    ...profileDirs(root, "agent", "sessions"),
+  ];
+  // OMP follows the XDG default (~/.local/share) when XDG_DATA_HOME is unset, except on Windows.
+  const xdg = firstDefined(
+    process.env["XDG_DATA_HOME"],
+    undefined,
+    process.platform === "win32" ? "" : path.join(homeDir, ".local", "share"),
+  );
+  if (xdg.length > 0) {
+    dirs.push(path.join(xdg, "omp", "sessions"), ...profileDirs(path.join(xdg, "omp"), "sessions"));
+  }
+  return [...new Set(dirs)].sort();
 }
 
 export function resolveCliPaths(overrides?: PathOverrides): CliPaths {
@@ -77,6 +123,8 @@ export function resolveCliPaths(overrides?: PathOverrides): CliPaths {
     process.env["AGY_HOME"],
     path.join(homeDir, ".gemini", "antigravity-cli"),
   );
+  // Pi (@mariozechner/pi-coding-agent) resolves its agent dir the same way.
+  const piAgentDir = firstDefined(overrides?.piAgentDir, process.env["PI_CODING_AGENT_DIR"], path.join(homeDir, ".pi", "agent"));
 
   return {
     homeDir,
@@ -88,6 +136,11 @@ export function resolveCliPaths(overrides?: PathOverrides): CliPaths {
     sentLogFile: path.join(dataDir, "sent-log.jsonl"),
     claudeQuotaFile: path.join(dataDir, "quota-claude.jsonl"),
     antigravityQuotaFile: path.join(dataDir, "quota-antigravity.jsonl"),
+    ompQuotaFile: path.join(dataDir, "quota-omp.jsonl"),
+    piQuotaFile: path.join(dataDir, "quota-pi.jsonl"),
+    agentSessionDirs: agentSessionDirs(homeDir, piAgentDir),
+    piAgentDir,
+    piExtensionFile: path.join(piAgentDir, "extensions", "quotanerf.js"),
     codexSessionsDir: path.join(codexHome, "sessions"),
     claudeConfigDir,
     claudeProjectsDir: path.join(claudeConfigDir, "projects"),

@@ -33,9 +33,11 @@ import {
 import { agyEnvironment, pollAgyUsageCli, scanAntigravityLogs } from "./parsers/antigravity.ts";
 import { queryClaude, scanClaudeLogs } from "./parsers/claude.ts";
 import { scanCodexLogs } from "./parsers/codex.ts";
+import { OmpSeenStore, pollOmpUsageCli, scanOmpLogs } from "./parsers/omp.ts";
 import {
   scanAppendedLines,
   latestQuotaForWindow,
+  readStoredQuotaFile,
   type ProviderScanResult,
   type QuotaSnapshotEvent,
 } from "./parsers/types.ts";
@@ -199,19 +201,46 @@ export interface ScanSingleProviderOptions {
   readonly paths: CliPaths;
   readonly cursors: Map<string, FileCursor>;
   readonly watermarks: Map<string, ClaudeMessageWatermark>;
+  readonly ompSeen: OmpSeenStore;
   readonly ignoreCursors: boolean;
   readonly pollAgy: boolean;
+  readonly pollOmp: boolean;
 }
 
 export async function scanSingleProvider(
   options: ScanSingleProviderOptions,
 ): Promise<ProviderScanResult> {
   if (options.provider === "codex") {
-    return scanCodexLogs({
+    const codex = await scanCodexLogs({
       sessionsDir: options.paths.codexSessionsDir,
       cursors: options.cursors,
       ignoreCursors: options.ignoreCursors,
     });
+    // OMP and Pi openai-codex turns, `omp usage` windows, and the Pi extension's
+    // rate-limit log all join the codex stream.
+    if (options.pollOmp) {
+      await pollOmpUsageCli(options.paths.ompQuotaFile).catch(() => []);
+    }
+    const omp = await scanOmpLogs({
+      sessionDirs: options.paths.agentSessionDirs,
+      cursors: options.cursors,
+      seen: options.ompSeen,
+      ignoreCursors: options.ignoreCursors,
+    });
+    const agentQuotas: Array<QuotaSnapshotEvent> = [];
+    for (const quotaFile of [options.paths.ompQuotaFile, options.paths.piQuotaFile]) {
+      agentQuotas.push(...await readStoredQuotaFile("codex", quotaFile, {
+        cursors: options.cursors,
+        ignoreCursors: options.ignoreCursors,
+      }));
+    }
+    return {
+      ...codex,
+      turns: [...codex.turns, ...omp.turns],
+      quotas: [...codex.quotas, ...agentQuotas],
+      filesScanned: codex.filesScanned + omp.filesScanned,
+      bytesRead: codex.bytesRead + omp.bytesRead,
+    };
   }
   if (options.provider === "claude") {
     return scanClaudeLogs({
@@ -283,8 +312,14 @@ export interface ScanLocalOptions {
   readonly providers?: ReadonlyArray<Provider> | undefined;
   readonly dryRun?: boolean;
   readonly pollAgy?: boolean;
+  readonly pollOmp?: boolean;
   readonly minDelta5h?: number;
   readonly minDelta7d?: number;
+}
+
+/** Dry runs reread every log from the start, so they also start with no OMP marks. */
+function ompSeenStore(state: CliState, dryRun: boolean): OmpSeenStore {
+  return dryRun ? new OmpSeenStore([], 0) : new OmpSeenStore(state.omp_seen ?? [], state.omp_floor_ms ?? 0);
 }
 
 export async function scanLocalProviders(options: ScanLocalOptions): Promise<FullLocalScanResult> {
@@ -296,6 +331,7 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
 
   const watermarks = new Map<string, ClaudeMessageWatermark>();
   for (const w of state.claude_watermarks) watermarks.set(w.message_id, w);
+  const ompSeen = ompSeenStore(state, isDryRun);
 
   const emittedKeys = new Set<string>(isDryRun ? [] : state.emitted_burst_keys);
   const targetProviders = options.providers ?? PROVIDERS;
@@ -308,8 +344,10 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
         paths: options.paths,
         cursors,
         watermarks,
+        ompSeen,
         ignoreCursors: isDryRun,
         pollAgy: options.pollAgy === true,
+        pollOmp: options.pollOmp === true,
       }),
     ),
   );
@@ -375,6 +413,8 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
     version: 1,
     cursors: [...cursors.values()],
     claude_watermarks: [...watermarks.values()],
+    omp_seen: ompSeen.items,
+    omp_floor_ms: ompSeen.floorMs,
     emitted_burst_keys: [...emittedKeys],
     pending_anchors: nextAnchors,
     pending_turns: nextPendingTurns,

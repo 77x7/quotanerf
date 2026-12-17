@@ -200,7 +200,9 @@ func run(child bool) error {
 		CodexSessionsDir:  filepath.Join(cmp.Or(os.Getenv("CODEX_HOME"), filepath.Join(home, ".codex")), "sessions"),
 		ClaudeProjectsDir: filepath.Join(cmp.Or(os.Getenv("CLAUDE_CONFIG_DIR"), filepath.Join(home, ".claude")), "projects"),
 		ClaudeQuotaFile:   filepath.Join(data, "quota-claude.jsonl"), AntigravityQuotaFile: filepath.Join(data, "quota-antigravity.jsonl"),
-		AntigravityBrainDir: filepath.Join(agy, "brain"), AntigravitySettingsFile: filepath.Join(agy, "settings.json")}
+		AntigravityBrainDir: filepath.Join(agy, "brain"), AntigravitySettingsFile: filepath.Join(agy, "settings.json"),
+		AgentSessionDirs: agentSessionDirs(home), OmpQuotaFile: filepath.Join(data, "quota-omp.jsonl"),
+		PiQuotaFile: filepath.Join(data, "quota-pi.jsonl")}
 	var c Config
 	if err := readJSON(filepath.Join(conf, "config.json"), &c); err != nil {
 		return err
