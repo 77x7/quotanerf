@@ -6,6 +6,8 @@ import type { Provider } from "@quotanerf/shared";
 import { PROVIDER_META } from "./fixtureData.ts";
 import { createLogoMorph, LOGO_MORPH_SECONDS, prepareOutline } from "./logo-morph.ts";
 
+// The GLBs carry only POSITION and indices: loadProviderGeometry recomputes normals and no
+// material samples UVs. Re-export with TEXCOORD_0 if a textured material is ever added.
 const MODEL_PATHS = {
   claude: "/proto-3d/claude.glb",
   codex: "/proto-3d/codex.glb",

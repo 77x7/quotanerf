@@ -36,6 +36,8 @@
       </style>
     </noscript>
     <link rel="icon" type="image/svg+xml" href="/proto-brand/quotanerf-icon.svg" />
+    <!-- Matches fetch()'s defaults in src/api.ts (cors mode, same-origin credentials) so main.tsx reuses this response. -->
+    <link rel="preload" href="/api/v1/dashboard/summary" as="fetch" crossorigin="anonymous" />
     <link rel="preload" href="/fonts/unica-core.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/unica-medium-core.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/adapter-core.woff2" as="font" type="font/woff2" crossorigin />

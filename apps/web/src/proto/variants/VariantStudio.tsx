@@ -35,9 +35,51 @@ import {
   useClipboardCopy,
 } from "../ProtoComponents.tsx";
 import { Methodology } from "../../components/Methodology.tsx";
-import { Sculpture3DCanvas } from "../Sculpture3DCanvas.tsx";
+import type { Sculpture3DCanvas as Sculpture3DCanvasComponent } from "../Sculpture3DCanvas.tsx";
 
 const PROVIDERS: ReadonlyArray<Provider> = ["claude", "codex", "antigravity"];
+
+// Three.js was ~60% of the entry bundle (650 of 1,045 kB), so the sculpture ships as its own
+// chunk. The browser starts fetching it at module load, in parallel with hydration; prerender
+// (no `document`) skips it.
+// This is deliberately not React.lazy + Suspense: renderToString cannot wait for a lazy
+// component, so the boundary would ship as a client-rendered fallback and hydration would
+// report a recoverable error. Instead, server and first client render both emit the same
+// placeholder, and the real canvas swaps in after mount.
+const sculptureModule = typeof document === "undefined" ? null : import("../Sculpture3DCanvas.tsx");
+
+/** Holds the sculpture's exact footprint until the Three.js chunk arrives, so there is no layout shift. */
+function SculptureSlot(props: Parameters<typeof Sculpture3DCanvasComponent>[0]) {
+  const [Canvas, setCanvas] = useState<typeof Sculpture3DCanvasComponent | null>(null);
+  useEffect(() => {
+    let active = true;
+    // A failed chunk load leaves the placeholder in place, like a missing WebGL context.
+    sculptureModule?.then((mod) => {
+      if (active) setCanvas(() => mod.Sculpture3DCanvas);
+    }, () => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+  if (Canvas) return <Canvas {...props} />;
+  const size = props.size ?? 240;
+  // Mirrors Sculpture3DCanvas's wrapper and resting shadow; keep the two in sync.
+  return (
+    <div className="relative inline-flex flex-col items-center select-none" aria-hidden="true">
+      <div style={{ width: size, height: size }} />
+      <span
+        className="pointer-events-none absolute bottom-[21px] rounded-full"
+        style={{
+          width: Math.round(size * 0.3),
+          height: 7,
+          background: "radial-gradient(ellipse at center, rgba(0,0,0,0.085) 0%, transparent 72%)",
+          filter: "blur(3px)",
+        }}
+      />
+    </div>
+  );
+}
+
 const INSTALL_CMD = "npx -y quotanerf share enable";
 
 type Chart = "history" | "busy" | "tokens";
@@ -767,7 +809,7 @@ export function VariantStudio(props: StudioProps) {
             <div className="qn-identity mb-3 lg:hidden">{brand}</div>
 
             <div className="qn-sculpture -mt-4 mb-1">
-              <Sculpture3DCanvas
+              <SculptureSlot
                 provider={selectedProvider}
                 isNerf={Boolean(selected?.verdict.isNerf)}
                 size={242}
