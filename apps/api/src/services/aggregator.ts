@@ -7,6 +7,7 @@ import {
   reporterWeights,
   DashboardEstimates,
   detectNerfShift,
+  estimateBurstImpliedUsd,
   estimateWindowValue,
   filterMadOutliers,
   formatUtcIso,
@@ -42,7 +43,7 @@ import {
 import { loadCatalog } from "./catalog.ts";
 
 function summaryKey(version: string) {
-  return `dashboard:v6:summary:${version}`;
+  return `dashboard:v7:summary:${version}`;
 }
 
 function cacheKeyTimeseries(
@@ -52,7 +53,7 @@ function cacheKeyTimeseries(
   windowType: WindowType,
   range: TimeRange,
 ): string {
-  return `dashboard:v6:ts:${version}:${provider}:${planTier}:${windowType}:${range}`;
+  return `dashboard:v7:ts:${version}:${provider}:${planTier}:${windowType}:${range}`;
 }
 
 function cacheKeyHeatmap(
@@ -61,7 +62,7 @@ function cacheKeyHeatmap(
   planTier: PlanTier,
   windowType: WindowType,
 ): string {
-  return `dashboard:v6:heatmap:${version}:${provider}:${planTier}:${windowType}`;
+  return `dashboard:v7:heatmap:${version}:${provider}:${planTier}:${windowType}`;
 }
 
 function shiftIsoHours(baseIso: string, deltaHours: number): string {
@@ -104,6 +105,27 @@ function nullableEstimateFields(est: ReturnType<typeof estimateWindowValue>) {
   };
 }
 
+/**
+ * Upper-tail implied-USD cap for a slice (median + 5 * scaled MAD).
+ * Applied before hourly bucketing so delayed-quota spikes in low-volume hours
+ * (< 4 bursts, where per-hour MAD is a no-op) do not stretch the chart Y-axis,
+ * while genuine downward nerfs are never filtered out.
+ */
+export function sliceUpperBoundUsd(
+  bursts: ReadonlyArray<StoredBurst>,
+  provider: Provider,
+): number {
+  const values = bursts
+    .filter((b) => b.status === "accepted")
+    .map((b) => estimateBurstImpliedUsd(b, provider))
+    .filter((v) => v > 0);
+  if (values.length < 4) return Number.POSITIVE_INFINITY;
+  const med = median(values);
+  const rawMad = median(values.map((v) => Math.abs(v - med)));
+  const scaledMad = Math.max(1.4826 * rawMad, med * 0.05);
+  return med + 5 * scaledMad;
+}
+
 function computeHourlyRow(
   provider: Provider,
   planTier: PlanTier,
@@ -111,9 +133,12 @@ function computeHourlyRow(
   bucketUtc: string,
   bucketBursts: ReadonlyArray<StoredBurst>,
   nowIso: string,
+  maxImpliedUsd = Number.POSITIVE_INFINITY,
 ): HourlyAggregateRow {
   const communityClean = filterMadOutliers(
-    bucketBursts.filter((b) => b.status === "accepted"),
+    bucketBursts.filter(
+      (b) => b.status === "accepted" && estimateBurstImpliedUsd(b, provider) <= maxImpliedUsd,
+    ),
     provider,
   ).accepted;
 
@@ -351,6 +376,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
       if (!sliceBursts.length) continue;
       slicesProcessed += 1;
 
+      const upperBound = sliceUpperBoundUsd(sliceBursts, tierMeta.provider);
       const byBucket = groupByBucket(sliceBursts);
       const sortedBuckets = [...byBucket.keys()].sort();
       const rows: Array<HourlyAggregateRow> = [];
@@ -364,6 +390,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
           bucketUtc,
           bucketBursts,
           ts,
+          upperBound,
         );
         rows.push(row);
         hourlyRowsWritten += 1;
@@ -638,12 +665,14 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   );
 
   const weights = reporterWeights(rawBursts, nowIso);
-  const bursts = catalog.priced(eligibleReports(rawBursts, nowIso, weights)).filter(b => b.bucket_utc >= since);
+  const allPriced = catalog.priced(eligibleReports(rawBursts, nowIso, weights));
+  const upperBound = sliceUpperBoundUsd(allPriced, params.provider);
+  const bursts = allPriced.filter(b => b.bucket_utc >= since);
   // Older hours may predate this catalog and lie outside the hourly rebuild.
   const currentRows = new Map(rows.map(row => [row.bucket_utc, row]));
   const points = Array.from(groupByBucket(bursts), ([hour, group]) =>
     toTimeseriesPoint(currentRows.get(hour) ??
-      computeHourlyRow(params.provider, params.planTier, params.windowType, hour, group, nowIso)),
+      computeHourlyRow(params.provider, params.planTier, params.windowType, hour, group, nowIso, upperBound)),
   );
   // Match the hourly job's exact 7d baseline and 6h current window regardless of display range (7d/30d/90d).
   const since7d = shiftIsoHours(nowIso, -7 * 24);

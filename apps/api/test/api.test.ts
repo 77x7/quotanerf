@@ -580,4 +580,62 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       sqlite.close();
     }
   });
+
+  it("filters extreme upper-tail spikes in low-volume hours while preserving downward nerfs", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(
+      sqlite.layer,
+      memoryCacheLayer(),
+      memorySnapshotLayer(),
+      httpAlertWebhookLayer(undefined),
+    );
+    try {
+      const insert = sqlite.db.prepare(`INSERT INTO raw_bursts
+        (id, contributor_hash, machine_id, status, provider, plan_tier, model, reasoning_effort,
+         cli_version, window_type, window_resets_at_bucket, bucket_utc, start_ts, end_ts, delta_pct,
+         delta_input_tokens, delta_cached_tokens, delta_output_tokens, delta_reasoning_tokens, turns, received_at)
+        VALUES (?, ?, ?, 'accepted', 'codex', 'plus_20', 'gpt-5.3-codex', 'medium',
+                '0.1.21', '5h', ?, ?, ?, ?, ?, ?, 0, 0, 0, 3, ?)`);
+
+      // Seed 6 baseline hours (~.50 implied: 200k input at .75/1M = .35 for 2% -> .50)
+      for (let h = 1; h <= 6; h++) {
+        const hour = `2026-12-13T0${h}:00:00Z`;
+        const end = `2026-12-13T0${h}:05:00Z`;
+        insert.run(`base-${h}`, `contrib-${h}`, `mach-${h}`, "2026-12-13T10:00:00Z", hour, hour, end, 2, 200_000, end);
+      }
+
+      // Low-volume hour (only 2 bursts): one normal (.50) + one 10x spike ()
+      const spikeHour = "2026-12-13T23:00:00Z";
+      insert.run("spike-norm", "contrib-a", "mach-a", "2026-12-14T02:00:00Z", spikeHour, spikeHour, "2026-12-13T23:04:00Z", 2, 200_000, "2026-12-13T23:04:00Z");
+      insert.run("spike-bad", "contrib-b", "mach-b", "2026-12-14T02:00:00Z", spikeHour, spikeHour, "2026-12-13T23:05:00Z", 2, 2_000_000, "2026-12-13T23:05:00Z");
+
+      // Low-volume hour (only 2 bursts): genuine 60% downward nerf (~ implied)
+      const nerfHour = "2026-12-14T01:00:00Z";
+      insert.run("nerf-a", "contrib-a", "mach-a", "2026-12-14T05:00:00Z", nerfHour, nerfHour, "2026-12-14T01:04:00Z", 5, 200_000, "2026-12-14T01:04:00Z");
+      insert.run("nerf-b", "contrib-b", "mach-b", "2026-12-14T05:00:00Z", nerfHour, nerfHour, "2026-12-14T01:05:00Z", 5, 200_000, "2026-12-14T01:05:00Z");
+
+      const nowIso = "2026-12-14T02:00:00Z";
+      await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+
+      const ts = await Effect.runPromise(
+        getTimeseries({
+          provider: "codex",
+          planTier: "plus_20",
+          windowType: "5h",
+          range: "7d",
+          nowIso,
+        }).pipe(Effect.provide(appLayer)),
+      );
+
+      const spikePoint = ts.points.find((p) => p.bucket_utc === spikeHour);
+      expect(spikePoint?.community_q25_usd).not.toBeNull();
+      expect(spikePoint!.community_q25_usd!).toBeLessThan(30);
+
+      const nerfPoint = ts.points.find((p) => p.bucket_utc === nerfHour);
+      expect(nerfPoint?.community_q25_usd).not.toBeNull();
+      expect(nerfPoint!.community_q25_usd!).toBeLessThanOrEqual(11);
+    } finally {
+      sqlite.close();
+    }
+  });
 });
