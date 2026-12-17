@@ -214,7 +214,7 @@ describe("Codex CLI incremental rollout parser", () => {
         },
         rate_limits: {
           plan_type: "pro",
-          primary: { used_percent: 13.0, window_minutes: 10080, resets_at: 1797960000 },
+          primary: { used_percent: 14.0, window_minutes: 10080, resets_at: 1797960000 },
           secondary: { used_percent: 17.0, window_minutes: 300, resets_at: 1797361200 },
         },
       },
@@ -240,7 +240,7 @@ describe("Codex CLI incremental rollout parser", () => {
     });
     expect(bursts).toHaveLength(2);
     for (const { payload } of bursts) {
-      expect(payload.delta_pct).toBe(payload.window_type === "5h" ? 7 : 1);
+      expect(payload.delta_pct).toBe(payload.window_type === "5h" ? 7 : 2);
       expect(payload.delta_input_tokens).toBe(50_000);
       expect(payload.delta_cached_tokens).toBe(170_000);
     }

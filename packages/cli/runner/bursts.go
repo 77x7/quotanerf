@@ -88,7 +88,7 @@ func (s *State) settle(c Config, fresh []Turn, readings []Quota) {
 		}
 		for _, window := range []string{"5h", "7d"} {
 			threshold := 2.0
-			if window == "7d" {
+			if window == "7d" && provider == "antigravity" {
 				threshold = 1
 			}
 			var anchor Quota

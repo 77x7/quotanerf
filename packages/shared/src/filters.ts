@@ -17,6 +17,15 @@ export interface BurstClassification {
 }
 
 export const MIN_REPORT_DELTA = { "5h": 2, "7d": 1 } as const;
+
+// Codex and Claude report whole-integer quota percentages, where a 1% weekly
+// tick can come from a single tiny prompt crossing an integer boundary.
+// Antigravity reports high-precision floating-point remaining fractions, so 1%
+// weekly deltas are exact.
+export function minReportDelta(provider: Provider, windowType: "5h" | "7d"): number {
+  if (windowType === "5h") return MIN_REPORT_DELTA["5h"];
+  return provider === "antigravity" ? MIN_REPORT_DELTA["7d"] : 2;
+}
 export const MAX_BURST_SPAN_MS = 3 * 60 * 60 * 1000;
 // Allow a full surprise mid-week provider reset on 7d windows without rejecting valid post-reset bursts.
 const MAX_WINDOW_CUMULATIVE_PCT = { "5h": 105, "7d": 210 } as const;
@@ -87,7 +96,7 @@ export function classifyIncomingBurst(
     return { status: "monotonicity_rejected", reason: "non-positive delta_pct" };
   }
 
-  const minDelta = MIN_REPORT_DELTA[incoming.window_type];
+  const minDelta = minReportDelta(incoming.provider, incoming.window_type);
   if (incoming.delta_pct < minDelta) {
     return {
       status: "outlier_excluded",

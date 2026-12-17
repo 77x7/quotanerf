@@ -1,6 +1,6 @@
 import {
   MAX_BURST_SPAN_MS,
-  MIN_REPORT_DELTA,
+  minReportDelta,
   isPlanTierForProvider,
   floorToUtcHourIso,
   type PlanTier,
@@ -206,8 +206,8 @@ function buildBurstsForWindow(
 
   const minDelta =
     windowType === "5h"
-      ? (options.minDelta5h ?? MIN_REPORT_DELTA["5h"])
-      : (options.minDelta7d ?? MIN_REPORT_DELTA["7d"]);
+      ? (options.minDelta5h ?? minReportDelta(options.provider, "5h"))
+      : (options.minDelta7d ?? minReportDelta(options.provider, "7d"));
   const emitted: Array<BuiltBurstEntry> = [];
   let anchor = first;
   let turnIdx = 0;

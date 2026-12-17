@@ -13,6 +13,7 @@ import {
   HeatmapResponse,
   MAX_BURST_SPAN_MS,
   median,
+  minReportDelta,
   NERF_SHIFT_THRESHOLD_PCT,
   PLAN_TIER_CATALOG,
   REFERENCE_WORKLOADS,
@@ -190,6 +191,7 @@ export function eligibleReports<T extends StoredBurst>(rows: readonly T[], nowIs
     const start = firstSeen.get(id);
     const spanMs = Date.parse(r.end_ts) - Date.parse(r.start_ts);
     if (Number.isNaN(spanMs) || spanMs > MAX_BURST_SPAN_MS) return false;
+    if (r.delta_pct < minReportDelta(r.provider, r.window_type)) return false;
     if (!weights.get(id) || excluded.has(id) || start === undefined || (hits.get(id) ?? 0) >= 3) return false;
     if ((registrations.get(Math.floor(start/60000)) ?? 0) >= 25 && now-start < 7*86400_000) return false;
     return (volume.get(id) ?? 0) <= 24 || Date.parse(r.received_at) < now-3600_000;

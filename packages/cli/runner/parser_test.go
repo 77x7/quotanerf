@@ -91,7 +91,7 @@ func TestManagedAgyTranscripts(t *testing.T) {
 func TestProLiteWeekly(t *testing.T) {
 	var turns []Turn
 	var readings []Quota
-	for i, pct := range []int{20, 20, 21} {
+	for i, pct := range []int{20, 20, 21, 22} {
 		line := fmt.Sprintf(`{"type":"event_msg","timestamp":"2026-12-16T12:0%d:00Z","payload":{"type":"token_count","rate_limits":{"plan_type":"prolite","primary":{"window_minutes":10080,"used_percent":%d,"resets_at":1797960000}}}}`, i, pct)
 		processCodexLine([]byte(line), &codexFileState{}, &turns, &readings)
 	}
@@ -101,8 +101,13 @@ func TestProLiteWeekly(t *testing.T) {
 	if len(s.PendingUploads) != 0 || s.LastQuotaMs["codex"] != readings[1].TimestampMs || s.PendingAnchors[0].TimestampMs != readings[0].TimestampMs {
 		t.Fatal("latest reading must not advance baseline")
 	}
-	s.settle(Config{}, nil, readings[2:])
-	if len(s.PendingUploads) != 1 || s.PendingUploads[0].Payload.DeltaPct != 1 || s.PendingUploads[0].Payload.PlanTier != "pro_100" || s.PendingUploads[0].Payload.WindowType != "7d" {
+	// A 1% integer weekly delta must not emit (avoids boundary-crossing noise).
+	s.settle(Config{}, nil, readings[2:3])
+	if len(s.PendingUploads) != 0 {
+		t.Fatal("1% weekly Codex delta should wait for >= 2%")
+	}
+	s.settle(Config{}, nil, readings[3:])
+	if len(s.PendingUploads) != 1 || s.PendingUploads[0].Payload.DeltaPct != 2 || s.PendingUploads[0].Payload.PlanTier != "pro_100" || s.PendingUploads[0].Payload.WindowType != "7d" {
 		t.Fatal("missing weekly Pro 100 report")
 	}
 }
