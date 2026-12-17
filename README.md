@@ -63,7 +63,7 @@ npx -y quotanerf proxy disable
 
 keep the management key in a private file readable by the scheduler. the default management url is `http://127.0.0.1:8317/v0/management`. use `--url https://proxy.example.invalid/v0/management` for a remote proxy. set `--retention-seconds` to match the proxy if you use a shorter retention (900–3600 seconds). quotanerf relies on this setting because the queue response omits retention. allow extra time for scheduler delays.
 
-the first sync establishes a baseline. sync again after usage to measure a change. dry runs read account metadata and show the last sync's proxy reports without consuming the queue or uploading. codex plans come from the proxy. claude needs a matching `plan_tiers.claude` in the config, such as `claude_max_100`, shared by all claude accounts. leave it unset to skip claude if the accounts have different plans.
+each `proxy enable` records a new `proxy.enabled_at`. sync ignores earlier requests and uses the first quota observation at or after that time as the baseline. sync again after usage to measure a change. dry runs read account metadata and show the last sync's proxy reports without consuming the queue or uploading. codex plans come from the proxy. claude needs a matching `plan_tiers.claude` in the config, such as `claude_max_100`, shared by all claude accounts. leave it unset to skip claude if the accounts have different plans.
 
 the same report fields leave the machine when sharing is enabled. the proxy url, management key, account identifiers and raw responses stay local. all accounts use the install's existing id and signing key.
 

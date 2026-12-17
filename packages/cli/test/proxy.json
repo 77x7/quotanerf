@@ -1,4 +1,32 @@
 {
+  "cases": [
+    {"name":"incomplete","bursts":2,"snapshots":4,"trailing":2,
+     "prior":[{"auth_index":"sample-b","timestamp":"2030-01-01T00:17:00Z","model":"prior","tokens":{"input_tokens":2,"output_tokens":0}}],
+     "rows":[
+      {"auth_index":"sample-b","timestamp":"2030-01-01T00:06:00Z","model":"zero","tokens":{"input_tokens":0,"output_tokens":0}},
+      {"auth_index":"sample-b","timestamp":"2030-01-01T00:16:00Z","model":"later","tokens":{"input_tokens":1,"output_tokens":0}}
+    ]},
+    {"name":"nullable","bursts":2,"snapshots":4,"dropped":1,"plusInput":64,"rows":[
+      {"auth_index":"sample-b","timestamp":"2030-01-01T00:06:00Z","model":"missing","tokens":{"input_tokens":1}},
+      {"auth_index":"sample-c","timestamp":"2030-01-01T00:11:00Z","model":"demo-three","failed":null,"reasoning_effort":null,"token_breakdown":null,"tokens":{"input_tokens":1,"output_tokens":0,"cached_tokens":null}},
+      {"timestamp":"2030-01-01T00:11:00Z","model":"unknown","tokens":{"input_tokens":1,"output_tokens":0}}
+    ]},
+    {"name":"brokenBody","bursts":0,"snapshots":0,"rows":[]},
+    {"name":"badTimestamp","plusInput":64,"bursts":2,"snapshots":4,"rows":[
+      {"auth_index":"sample-b","timestamp":"invalid","model":"bad","tokens":{"input_tokens":1,"output_tokens":0}},
+      {"auth_index":"sample-c","timestamp":"2030-01-01T04:11:00.123456789+04:00","model":"demo-three","tokens":{"input_tokens":1,"output_tokens":0}}
+    ],"files":[{"auth_index":"bad","disabled":"no"}]},
+    {"name":"wrongType","bursts":2,"snapshots":4,"rows":[
+      {"auth_index":"sample-b","timestamp":"2030-01-01T00:06:00Z","model":"bad","tokens":{"input_tokens":"1","output_tokens":0}}
+    ]},
+    {"name":"tie","bursts":3,"snapshots":4,"rows":[],"models":{
+      "z":{"observed_at":"2030-01-01T00:15:00Z","signals":{"anthropic-ratelimit-unified-5h-utilization":"0.30","anthropic-ratelimit-unified-5h-reset":"1893474000"}},
+      "a":{"observed_at":"2030-01-01T00:15:00Z","signals":{"anthropic-ratelimit-unified-5h-utilization":"0.28","anthropic-ratelimit-unified-5h-reset":"1893474000"}}
+    }},
+    {"name":"switchover","enabled_at":1893456600000,"bursts":0,"snapshots":4,"rows":[
+      {"timestamp":"2030-01-01T00:09:59Z","model":"old","tokens":{"input_tokens":1,"output_tokens":0}}
+    ]}
+  ],
   "before": [
     {"auth_index":"sample-a","type":"codex","model_quotas":{"demo":{"observed_at":"2030-01-01T00:00:00Z","signals":{
       "X-Codex-Plan-Type":"pro","X-Codex-Primary-Window-Minutes":"10080","X-Codex-Primary-Used-Percent":"10","X-Codex-Primary-Reset-At":"1894060800",

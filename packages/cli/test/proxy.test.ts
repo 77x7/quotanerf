@@ -6,7 +6,7 @@ import { expect, it } from "@effect/vitest";
 import { runCli } from "../src/commands.ts";
 import { createDefaultConfig, readConfig, readState, writeConfig, type CliConfig } from "../src/config.ts";
 import { resolveCliPaths } from "../src/paths.ts";
-import { proxyUrl, settleProxy } from "../src/proxy.ts";
+import { pollProxy, proxyUrl, settleProxy } from "../src/proxy.ts";
 import fixture from "./proxy.json" with { type: "json" };
 
 const config: CliConfig = {
@@ -58,7 +58,7 @@ it("sync consumes the queue, dry-run previews without popping, and the key stays
   const server = createServer((req, res) => {
     if (req.headers.authorization !== "Bearer " + key) return res.writeHead(401).end();
     if (req.url === "/auth-files") return res.end(JSON.stringify({ files: pops ? fixture.after : fixture.before }));
-    if (req.url === "/usage-queue?count=10000") return res.end(JSON.stringify(pops++ ? fixture.rows : []));
+    if (req.url === "/usage-queue?count=10000") return res.end(pops === 2 ? "[" : JSON.stringify(pops++ ? fixture.rows : []));
     return res.writeHead(404).end();
   });
   try {
@@ -73,6 +73,8 @@ it("sync consumes the queue, dry-run previews without popping, and the key stays
     await writeFile(path.join(paths.claudeProjectsDir, "sample.jsonl"), "{}\n");
     await writeConfig(paths, { ...createDefaultConfig(), plan_tiers: config.plan_tiers });
     await run("proxy", "enable", "--url", url, "--key-file", file);
+    const enabledAt = (await readConfig(paths)).proxy?.enabled_at;
+    expect(enabledAt).toBeTypeOf("number");
     await run("proxy", "status");
     expect(output.at(-1)).toContain("local_scanning_skipped");
     await run("sync");
@@ -84,6 +86,11 @@ it("sync consumes the queue, dry-run previews without popping, and the key stays
     expect(state.pending_uploads).toHaveLength(3);
     expect(JSON.parse(output.at(-1) ?? "{}").payloads).toEqual(state.pending_uploads.map(e => e.payload));
     expect(output.join("") + await readFile(paths.configFile, "utf8") + JSON.stringify(state)).not.toContain(key);
+    await run("sync");
+    expect((await readState(paths)).proxy).toBeUndefined();
+    await run("proxy", "enable", "--url", url, "--key-file", file);
+    expect((await readConfig(paths)).proxy?.enabled_at).toBeGreaterThan(enabledAt ?? 0);
+    expect((await readState(paths)).pending_uploads).toHaveLength(3);
     await run("proxy", "disable");
     expect((await readConfig(paths)).proxy).toBeUndefined();
     expect((await readState(paths)).proxy).toBeUndefined();
@@ -92,3 +99,41 @@ it("sync consumes the queue, dry-run previews without popping, and the key stays
     await rm(homeDir, { recursive: true, force: true });
   }
 });
+
+for (const test of fixture.cases) {
+  it("proxy " + test.name, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "proxy-case-"));
+    const key_file = path.join(dir, "management");
+    const files = fixture.after.map(a => test.models && a.provider === "claude" ? { ...a, model_quotas: test.models } : a);
+    const server = createServer((req, res) => {
+      if (req.url === "/auth-files") return res.end(JSON.stringify({ files: [...files, ...(test.files ?? [])] }));
+      res.end(test.name === "brokenBody" ? "[" : JSON.stringify([...fixture.rows, ...test.rows]));
+    });
+    try {
+      await writeFile(key_file, "synthetic-management-example");
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!(address instanceof Object)) throw new Error("No listener");
+      const proxy = { url: "http://127.0.0.1:" + address.port, key_file, retention_seconds: 900, enabled_at: test.enabled_at ?? 0 };
+      const current = { ...config, proxy };
+      const previous = settleProxy(config, undefined, fixture.before, test.prior ?? [], Date.now());
+      const result = await pollProxy(current, previous, false, async () => {});
+      const cursor = result?.cursor;
+      if (!test.snapshots) {
+        expect(cursor).toBeUndefined();
+        return;
+      }
+      if (!cursor) throw new Error("Missing proxy cursor");
+      expect(Object.keys(cursor.snapshots)).toHaveLength(test.snapshots);
+      expect(cursor.preview).toHaveLength(test.bursts);
+      expect(Object.values(cursor.trailing).flat()).toHaveLength(test.trailing ?? 0);
+      expect(cursor.dropped_rows).toBe(test.dropped ?? 0);
+      if (test.plusInput) expect(cursor.preview.at(-1)?.payload.delta_input_tokens).toBe(test.plusInput);
+      if (test.models) expect(cursor.preview[1]?.payload.delta_pct).toBe(3);
+      if (test.enabled_at) expect(Object.keys(settleProxy(current, undefined, fixture.before, [], start).snapshots)).toHaveLength(0);
+    } finally {
+      server.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}

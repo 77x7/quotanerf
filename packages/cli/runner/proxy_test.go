@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,7 +14,14 @@ import (
 
 type proxyFixture struct {
 	Before, After []proxyAccount
-	Rows          []proxyUsage
+	Rows          []json.RawMessage
+	Cases         []struct {
+		Name                                            string
+		Bursts, Snapshots, Trailing, Dropped, PlusInput int
+		Enabled                                         int64 `json:"enabled_at"`
+		Rows, Files, Prior                              []json.RawMessage
+		Models                                          json.RawMessage
+	}
 }
 
 func loadProxyFixture(t *testing.T) (Config, proxyFixture) {
@@ -104,5 +112,76 @@ func TestProxySync(t *testing.T) {
 	data, err := json.Marshal(s)
 	if err != nil || bytes.Contains(data, []byte(key)) || bytes.Contains(data, []byte("sample-")) || len(s.PendingUploads) != 3 {
 		t.Fatal("invalid proxy sync or private data in state")
+	}
+}
+
+func TestProxyCases(t *testing.T) {
+	c, f := loadProxyFixture(t)
+	for _, tc := range f.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := proxyConfig{Retention: 900, KeyFile: filepath.Join(dir, "management")}
+			p.EnabledAt = tc.Enabled
+			c.Proxy = &p
+			if err := os.WriteFile(p.KeyFile, []byte("synthetic-management-example"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var raw struct{ After, Rows []json.RawMessage }
+			if err := readJSON("../test/proxy.json", &raw); err != nil {
+				t.Fatal(err)
+			}
+			if tc.Models != nil {
+				raw.After[1] = json.RawMessage(fmt.Sprintf(`{"auth_index":"sample-b","provider":"claude","model_quotas":%s}`, tc.Models))
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/auth-files" {
+					json.NewEncoder(w).Encode(map[string]any{"files": append(raw.After, tc.Files...)})
+					return
+				}
+				if tc.Name == "brokenBody" {
+					w.Write([]byte("["))
+					return
+				}
+				json.NewEncoder(w).Encode(append(raw.Rows, tc.Rows...))
+			}))
+			defer server.Close()
+			p.URL = server.URL
+			previous := settleProxy(c, nil, f.Before, tc.Prior, time.Now().UnixMilli())
+			if tc.Enabled > 0 && len(previous.Snapshots) != 0 {
+				t.Errorf("pre-enable snapshots: %d", len(previous.Snapshots))
+			}
+			s := State{Proxy: previous, LastQuotaMs: map[string]int64{}}
+			if err := s.collectProxy(c, filepath.Join(dir, "state.json")); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.PendingUploads) != tc.Bursts {
+				t.Fatalf("bursts: %d want %d", len(s.PendingUploads), tc.Bursts)
+			}
+			if tc.Snapshots == 0 {
+				if s.Proxy != nil {
+					t.Fatal("cursor retained")
+				}
+				return
+			}
+			if len(s.Proxy.Snapshots) != tc.Snapshots {
+				t.Fatalf("snapshots: %d want %d", len(s.Proxy.Snapshots), tc.Snapshots)
+			}
+			n := 0
+			for _, turns := range s.Proxy.Trailing {
+				n += len(turns)
+			}
+			if n != tc.Trailing {
+				t.Fatalf("trailing: %d", n)
+			}
+			if s.Proxy.DroppedRows != tc.Dropped {
+				t.Fatalf("dropped: %d", s.Proxy.DroppedRows)
+			}
+			if tc.PlusInput > 0 && s.PendingUploads[tc.Bursts-1].Payload.DeltaInputTokens != int64(tc.PlusInput) {
+				t.Fatal("valid usage lost")
+			}
+			if tc.Models != nil && s.PendingUploads[1].Payload.DeltaPct != 3 {
+				t.Fatalf("tie delta: %v", s.PendingUploads[1].Payload.DeltaPct)
+			}
+		})
 	}
 }

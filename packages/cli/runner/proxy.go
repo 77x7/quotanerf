@@ -17,16 +17,18 @@ import (
 )
 
 type proxyConfig struct {
+	EnabledAt int64  `json:"enabled_at"`
 	URL       string `json:"url"`
 	KeyFile   string `json:"key_file"`
 	Retention int64  `json:"retention_seconds"`
 }
 
 type proxyCursor struct {
-	Checked   int64             `json:"checked_ms"`
-	Snapshots map[string]Quota  `json:"snapshots"`
-	Trailing  map[string][]Turn `json:"trailing"`
-	Preview   []Entry           `json:"preview"`
+	DroppedRows int               `json:"dropped_rows"`
+	Checked     int64             `json:"checked_ms"`
+	Snapshots   map[string]Quota  `json:"snapshots"`
+	Trailing    map[string][]Turn `json:"trailing"`
+	Preview     []Entry           `json:"preview"`
 }
 
 type proxyAccount struct {
@@ -37,37 +39,39 @@ type proxyAccount struct {
 	IDToken   struct {
 		Plan string `json:"plan_type"`
 	} `json:"id_token"`
-	Models map[string]struct {
-		Observed time.Time `json:"observed_at"`
-		Signals  map[string]string
-	} `json:"model_quotas"`
+	Models map[string]json.RawMessage `json:"model_quotas"`
+}
+
+type proxyModel struct {
+	Observed string `json:"observed_at"`
+	Signals  map[string]string
 }
 
 type proxyUsage struct {
 	AuthIndex string `json:"auth_index"`
-	Timestamp time.Time
+	Timestamp string
 	Model     string
 	Failed    bool
 	Effort    string `json:"reasoning_effort"`
 	Tokens    *struct {
-		Input     int64  `json:"input_tokens"`
-		Output    int64  `json:"output_tokens"`
+		Input     *int64 `json:"input_tokens"`
+		Output    *int64 `json:"output_tokens"`
 		Reasoning int64  `json:"reasoning_tokens"`
 		Cached    int64  `json:"cached_tokens"`
 		Read      *int64 `json:"cache_read_tokens"`
 		Write     int64  `json:"cache_creation_tokens"`
 	}
-	Breakdown struct {
-		Version      int   `json:"schema_version"`
-		Unclassified int64 `json:"unclassified_tokens"`
+	Breakdown *struct {
+		Version      *int   `json:"schema_version"`
+		Unclassified *int64 `json:"unclassified_tokens"`
 		Input        struct {
-			Uncached int64 `json:"uncached_tokens"`
-			Read     int64 `json:"cache_read_tokens"`
-			Write    int64 `json:"cache_write_tokens"`
+			Uncached *int64 `json:"uncached_tokens"`
+			Read     *int64 `json:"cache_read_tokens"`
+			Write    *int64 `json:"cache_write_tokens"`
 		}
 		Output struct {
-			Visible   int64 `json:"non_reasoning_tokens"`
-			Reasoning int64 `json:"reasoning_tokens"`
+			Visible   *int64 `json:"non_reasoning_tokens"`
+			Reasoning *int64 `json:"reasoning_tokens"`
 		}
 	} `json:"token_breakdown"`
 }
@@ -81,11 +85,21 @@ func (a proxyAccount) snapshots(c Config) map[string]Quota {
 	if provider != "codex" && provider != "claude" {
 		return latest
 	}
-	for _, model := range a.Models {
-		if model.Observed.IsZero() {
+	// Equal timestamps keep the lexicographically first model.
+	names := make([]string, 0, len(a.Models))
+	for name := range a.Models {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		var model proxyModel
+		if json.Unmarshal(a.Models[name], &model) != nil {
 			continue
 		}
-		ms := model.Observed.UnixMilli()
+		ms, ok := parseTimestampMs(model.Observed)
+		if !ok || ms < c.Proxy.EnabledAt {
+			continue
+		}
 		h := map[string]string{}
 		for k, v := range model.Signals {
 			h[strings.ToLower(k)] = strings.TrimSpace(v)
@@ -125,38 +139,72 @@ func (a proxyAccount) snapshots(c Config) map[string]Quota {
 	return latest
 }
 
+func (u proxyUsage) hasRequiredFields() bool {
+	t, b := u.Tokens, u.Breakdown
+	if u.Timestamp == "" || u.Model == "" || t == nil || t.Input == nil || t.Output == nil {
+		return false
+	}
+	return b == nil || (b.Version != nil && b.Unclassified != nil && b.Input.Uncached != nil &&
+		b.Input.Read != nil && b.Input.Write != nil && b.Output.Visible != nil && b.Output.Reasoning != nil)
+}
+
 func (u proxyUsage) turn(provider string) (Turn, bool) {
 	t, b := u.Tokens, u.Breakdown
-	if t == nil || u.Timestamp.IsZero() {
+	ms, ok := parseTimestampMs(u.Timestamp)
+	if !ok || !u.hasRequiredFields() {
 		return Turn{}, false
 	}
 	cached, write, reasoning := t.Cached, t.Write, t.Reasoning
 	if t.Read != nil {
 		cached = *t.Read
 	}
-	input, output := t.Input, t.Output-reasoning
+	input, output := *t.Input, *t.Output-reasoning
 	if provider == "codex" {
 		input -= cached + write
 	}
-	if b.Version == 2 {
-		if b.Unclassified > 0 {
+	if b != nil && *b.Version == 2 {
+		if *b.Unclassified > 0 {
 			return Turn{}, false
 		}
-		input, cached, write = b.Input.Uncached, b.Input.Read, b.Input.Write
-		output, reasoning = b.Output.Visible, b.Output.Reasoning
+		input, cached, write = *b.Input.Uncached, *b.Input.Read, *b.Input.Write
+		output, reasoning = *b.Output.Visible, *b.Output.Reasoning
 	}
 	if min(input, cached, write, output, reasoning) < 0 || input+cached+write+output+reasoning <= 0 {
 		return Turn{}, false
 	}
-	ms := u.Timestamp.UnixMilli()
+
 	return Turn{Provider: provider, TimestampMs: ms, TimestampIso: formatUtcIsoMs(ms), Model: normalizeModelID(u.Model, "unknown"), ReasoningEffort: normalizeReasoningEffort(u.Effort), CliVersion: "unknown", Turns: 1, InputTokens: input, CachedTokens: cached, CacheWriteTokens: write, OutputTokens: output, ReasoningTokens: reasoning}, true
 }
 
-func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []proxyUsage, now int64) *proxyCursor {
+func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.RawMessage, now int64) *proxyCursor {
 	next := &proxyCursor{Checked: now, Snapshots: map[string]Quota{}, Trailing: map[string][]Turn{}, Preview: []Entry{}}
 	continuous := prev != nil && now >= prev.Checked && now-prev.Checked <= c.Proxy.Retention*1000
 	usage := map[string][]proxyUsage{}
-	for _, u := range rows {
+	incomplete := map[string]bool{}
+	for _, raw := range rows {
+		// Unmarshal may partially fill a struct on type errors. Recover the
+		// routing fields separately so a bad row still marks its account.
+		var u proxyUsage
+		err := json.Unmarshal(raw, &u)
+		if err != nil {
+			var route struct {
+				AuthIndex string `json:"auth_index"`
+				Timestamp string
+			}
+			_ = json.Unmarshal(raw, &route)
+			u.AuthIndex, u.Timestamp = route.AuthIndex, route.Timestamp
+		}
+		if ms, ok := parseTimestampMs(u.Timestamp); ok && ms < c.Proxy.EnabledAt {
+			continue
+		}
+		if u.AuthIndex == "" {
+			next.DroppedRows++
+			continue
+		}
+		if err != nil || !u.hasRequiredFields() {
+			incomplete[u.AuthIndex] = true
+			continue
+		}
 		if !u.Failed {
 			usage[u.AuthIndex] = append(usage[u.AuthIndex], u)
 		}
@@ -166,7 +214,6 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []proxy
 			continue
 		}
 		windows := file.snapshots(c)
-	windowLoop:
 		for _, window := range []string{"5h", "7d"} {
 			q, ok := windows[window]
 			if !ok {
@@ -179,10 +226,12 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []proxy
 				old = prev.Snapshots[id]
 				turns = prev.Trailing[id]
 			}
+			partial := incomplete[file.AuthIndex]
 			for _, row := range usage[file.AuthIndex] {
 				t, ok := row.turn(q.Provider)
 				if !ok {
-					continue windowLoop
+					partial = true
+					continue
 				}
 				turns = append(turns, t)
 			}
@@ -197,7 +246,7 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []proxy
 					interval = append(interval, t)
 				}
 			}
-			if old.Provider == "" || old.TimestampMs >= q.TimestampMs || len(interval) == 0 {
+			if partial || old.TimestampMs < c.Proxy.EnabledAt || old.Provider == "" || old.TimestampMs >= q.TimestampMs || len(interval) == 0 {
 				continue
 			}
 			// Keep plan overrides from replacing the account's observed Codex tier.
@@ -253,9 +302,16 @@ func (s *State) collectProxy(c Config, statePath string) error {
 		}
 		return nil
 	}
-	var auth struct{ Files []proxyAccount }
+	var auth struct{ Files []json.RawMessage }
 	if get("/auth-files", &auth) != nil || auth.Files == nil {
 		return errProxy
+	}
+	files := make([]proxyAccount, 0, len(auth.Files))
+	for _, raw := range auth.Files {
+		var file proxyAccount
+		if json.Unmarshal(raw, &file) == nil {
+			files = append(files, file)
+		}
 	}
 	// Invalidate before the destructive read, even if saving the new cursor later fails.
 	prev := s.Proxy
@@ -266,11 +322,11 @@ func (s *State) collectProxy(c Config, statePath string) error {
 		}
 	}
 	now := time.Now().UnixMilli()
-	var rows []proxyUsage
+	var rows []json.RawMessage
 	if get("/usage-queue?count=10000", &rows) != nil || rows == nil || len(rows) >= 10000 {
-		return errProxy
+		return nil
 	}
-	s.Proxy = settleProxy(c, prev, auth.Files, rows, now)
+	s.Proxy = settleProxy(c, prev, files, rows, now)
 	for _, q := range s.Proxy.Snapshots {
 		s.LastQuotaMs[q.Provider] = max(s.LastQuotaMs[q.Provider], q.TimestampMs)
 	}

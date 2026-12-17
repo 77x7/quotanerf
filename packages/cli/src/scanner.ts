@@ -451,7 +451,8 @@ async function withProxy(options: ScanLocalOptions, state: CliState, local: Full
   }
   const seen = new Set(local.state.emitted_burst_keys);
   const entries = (proxy.cursor?.preview ?? []).filter(e => targets.includes(e.payload.provider) && !seen.has(e.key));
-  const next = proxy.cursor ? { ...local.state, proxy: proxy.cursor } : local.state;
+  const { proxy: _stale, ...rest } = local.state;
+  const next = proxy.cursor ? { ...rest, proxy: proxy.cursor } : rest;
   return {
     config: local.config, scans, proxyAccounts: proxy.accounts, bursts: [...local.bursts, ...entries],
     state: {

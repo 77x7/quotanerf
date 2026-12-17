@@ -764,7 +764,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
           const key_file = path.resolve(file);
           assertPathNotCredential(key_file);
           if (!(await stat(key_file)).isFile()) throw new Error();
-          next = { ...base, proxy: { url, key_file, retention_seconds: retention } };
+          next = { ...base, proxy: { url, key_file, retention_seconds: retention, enabled_at: Date.now() } };
         } catch {
           throw new Error("Specify --key-file, an HTTPS or loopback management URL and retention of 900–3600 seconds.");
         }
