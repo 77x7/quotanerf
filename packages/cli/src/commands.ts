@@ -359,7 +359,7 @@ function reportScheduleFailure(io: CliIo) {
   io.stderr("Automatic checks couldn’t start. Run npx quotanerf sync for a single check, or retry npx quotanerf init --scheduler to set up 15-minute checks.");
 }
 
-async function maybeResolveAmbiguousAgyUltra(
+async function maybeResolveAntigravityPlan(
   paths: CliPaths,
   config: CliConfig,
   detected: readonly DetectedProviderCli[],
@@ -369,29 +369,38 @@ async function maybeResolveAmbiguousAgyUltra(
   if (!detected.some(d => d.provider === "antigravity" && (d.source === "cli" || d.source === "data_only"))) {
     return config;
   }
-  const ambiguous = Schema.fromJsonString(Schema.Struct({ tier: Schema.Literal("google_ai_ultra_ambiguous") }));
+  const storedPlan = Schema.fromJsonString(Schema.Struct({ tier: Schema.String }));
+  let storedTier: string | undefined;
   try {
     const plan = await readFile(path.join(paths.dataDir, "agy-plan.json"), "utf8");
-    if (Option.isNone(Schema.decodeUnknownOption(ambiguous)(plan))) return config;
+    const parsed = Schema.decodeUnknownOption(storedPlan)(plan);
+    if (Option.isSome(parsed)) storedTier = parsed.value.tier;
   } catch {
-    return config;
+    // No agy-plan.json yet on fresh installs — prompt below when interactive.
   }
+  // Skip prompting if a concrete paid tier was already auto-detected.
+  if (storedTier && storedTier !== "google_ai_ultra_ambiguous") return config;
 
   if (!io.isTty) {
-    io.stdout("Antigravity reports \"Google AI Ultra\" without the price tier. Set yours with:");
-    io.stdout("  npx -y quotanerf share enable --provider antigravity --tier google_ai_ultra_100  (or google_ai_ultra_200)");
+    if (storedTier === "google_ai_ultra_ambiguous") {
+      io.stdout("Antigravity reports \"Google AI Ultra\" without the price tier. Set yours with:");
+      io.stdout("  npx -y quotanerf share enable --provider antigravity --tier google_ai_ultra_100  (or google_ai_ultra_200)");
+    }
     return config;
   }
 
-  const picked = await prompts.select<PlanTierType | "skip">({
-    message: "Antigravity reports \"Google AI Ultra\". Which Ultra plan are you on?",
+  const picked = await prompts.select<PlanTierType | "auto">({
+    message: storedTier === "google_ai_ultra_ambiguous"
+      ? "Antigravity reports \"Google AI Ultra\". Which Ultra plan are you on?"
+      : "Which Antigravity plan are you on?",
     options: [
+      { value: "google_ai_pro_20", label: "Google AI Pro ($20)" },
       { value: "google_ai_ultra_100", label: "Google AI Ultra ($100 / 5x)" },
       { value: "google_ai_ultra_200", label: "Google AI Ultra ($200 / 20x)" },
-      { value: "skip", label: "Skip for now" },
+      { value: "auto", label: "Auto-detect / skip" },
     ],
   });
-  if (prompts.isCancel(picked) || picked === "skip") return config;
+  if (prompts.isCancel(picked) || picked === "auto") return config;
   return {
     ...config,
     plan_tiers: {
@@ -469,7 +478,7 @@ async function runShareCommand(
   const detected = await detectInstalledClis(paths);
   showHarnesses(io, detected);
   if (!options.provider && !options.tier) {
-    enabled = await maybeResolveAmbiguousAgyUltra(paths, enabled, detected, io);
+    enabled = await maybeResolveAntigravityPlan(paths, enabled, detected, io);
   }
   if ((!options.provider || options.provider === "claude") && hasClaude(detected)) {
     enabled = await configureClaude(paths, enabled, io);
