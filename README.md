@@ -47,6 +47,26 @@ claude code keeps your existing status line command. quotanerf wraps it to read 
 
 for antigravity, quotanerf can add a status line reader if you don't already have a custom one. the [cli guide](packages/cli/README.md) covers setup and updates.
 
+### use CLIProxyAPI for codex and claude code
+
+if several machines or accounts share a proxy, run this source on one install. it replaces local codex and claude scans, including omp and pi. antigravity still uses local data. enabling the source leaves your sharing preference unchanged.
+
+**sync consumes the proxy's entire usage queue, including records for other providers.** use it only with a dedicated queue and a single reader. another reader can silently remove part of an interval. in CLIProxyAPI, set `observability.usage.usage-statistics-enabled` to `true` and `observability.usage.redis-usage-queue-retention-seconds` to `3600`. the proxy default of 60 seconds is too short for 15-minute checks.
+
+```sh
+npx -y quotanerf proxy enable --key-file ./example-management.key
+npx -y quotanerf proxy status
+npx -y quotanerf sync
+npx -y quotanerf --dry-run
+npx -y quotanerf proxy disable
+```
+
+keep the management key in a private file readable by the scheduler. the default management url is `http://127.0.0.1:8317/v0/management`. use `--url https://proxy.example.invalid/v0/management` for a remote proxy. set `--retention-seconds` to match the proxy if you use a shorter retention (900–3600 seconds). quotanerf relies on this setting because the queue response omits retention. allow extra time for scheduler delays.
+
+the first sync establishes a baseline. sync again after usage to measure a change. dry runs read account metadata and show the last sync's proxy reports without consuming the queue or uploading. codex plans come from the proxy. claude needs a matching `plan_tiers.claude` in the config, such as `claude_max_100`, shared by all claude accounts. leave it unset to skip claude if the accounts have different plans.
+
+the same report fields leave the machine when sharing is enabled. the proxy url, management key, account identifiers and raw responses stay local. all accounts use the install's existing id and signing key.
+
 ## reading the charts
 
 if the same job used to take 2% of your quota and now takes 3%, you're spending 50% more quota on it. you'd fit about a third fewer of those jobs into a full window.

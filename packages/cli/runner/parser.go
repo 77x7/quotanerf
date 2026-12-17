@@ -28,6 +28,10 @@ var (
 // tiers across Codex, Claude Code, OMP, Pi, and Antigravity logs, mutating
 // state.Cursors, state.ClaudeWatermarks, and the OMP dedupe state in place.
 func scan(p Paths, state *State) ([]Turn, []Quota, map[string]string, error) {
+	return scanSources(p, state, false)
+}
+
+func scanSources(p Paths, state *State, proxy bool) ([]Turn, []Quota, map[string]string, error) {
 	var initCursors []Cursor
 	var initWatermarks []Watermark
 	var initOmpSeen []OmpMark
@@ -48,40 +52,42 @@ func scan(p Paths, state *State) ([]Turn, []Quota, map[string]string, error) {
 	var quotas []Quota
 	plans := make(map[string]string)
 
-	codexTurns, codexQuotas, codexPlan, err := scanCodexLogs(p.CodexSessionsDir, cursors, chunkBuf)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	turns = append(turns, codexTurns...)
-	quotas = append(quotas, codexQuotas...)
-	if codexPlan != "" {
-		plans["codex"] = codexPlan
-	}
-
-	// OMP and Pi openai-codex turns, `omp usage` windows, and the Pi extension's
-	// rate-limit log all join the codex stream.
-	if err := pollOmpUsageCli(p.OmpQuotaFile); err != nil {
-		return nil, nil, nil, err
-	}
-	ompTurns, err := scanOmpLogs(p.AgentSessionDirs, cursors, ompSeen, chunkBuf)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	turns = append(turns, ompTurns...)
-	for _, quotaFile := range []string{p.OmpQuotaFile, p.PiQuotaFile} {
-		agentQuotas, err := readStoredQuotaFile("codex", quotaFile, cursors, chunkBuf)
+	if !proxy {
+		codexTurns, codexQuotas, codexPlan, err := scanCodexLogs(p.CodexSessionsDir, cursors, chunkBuf)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		quotas = append(quotas, agentQuotas...)
-	}
+		turns = append(turns, codexTurns...)
+		quotas = append(quotas, codexQuotas...)
+		if codexPlan != "" {
+			plans["codex"] = codexPlan
+		}
 
-	claudeTurns, claudeQuotas, err := scanClaudeLogs(p.ClaudeProjectsDir, p.ClaudeQuotaFile, cursors, watermarks, chunkBuf)
-	if err != nil {
-		return nil, nil, nil, err
+		// OMP and Pi openai-codex turns, `omp usage` windows, and the Pi extension's
+		// rate-limit log all join the codex stream.
+		if err := pollOmpUsageCli(p.OmpQuotaFile); err != nil {
+			return nil, nil, nil, err
+		}
+		ompTurns, err := scanOmpLogs(p.AgentSessionDirs, cursors, ompSeen, chunkBuf)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		turns = append(turns, ompTurns...)
+		for _, quotaFile := range []string{p.OmpQuotaFile, p.PiQuotaFile} {
+			agentQuotas, err := readStoredQuotaFile("codex", quotaFile, cursors, chunkBuf)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			quotas = append(quotas, agentQuotas...)
+		}
+
+		claudeTurns, claudeQuotas, err := scanClaudeLogs(p.ClaudeProjectsDir, p.ClaudeQuotaFile, cursors, watermarks, chunkBuf)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		turns = append(turns, claudeTurns...)
+		quotas = append(quotas, claudeQuotas...)
 	}
-	turns = append(turns, claudeTurns...)
-	quotas = append(quotas, claudeQuotas...)
 
 	if err := pollAgyUsageCli(p.AntigravityQuotaFile); err != nil {
 		return nil, nil, nil, err

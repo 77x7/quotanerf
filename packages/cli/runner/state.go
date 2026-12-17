@@ -92,6 +92,7 @@ type Entry struct {
 }
 
 type State struct {
+	Proxy            *proxyCursor     `json:"proxy,omitempty"`
 	ClaudeProbe      *claudeProbe     `json:"claude_probe,omitempty"`
 	LastQuotaMs      map[string]int64 `json:"last_quota_ms,omitempty"`
 	Version          int              `json:"version"`
@@ -107,6 +108,7 @@ type State struct {
 }
 
 type Config struct {
+	Proxy          *proxyConfig      `json:"proxy,omitempty"`
 	AutoUpdates    *bool             `json:"auto_updates"`
 	Version        int               `json:"version"`
 	MachineID      string            `json:"machine_id"`

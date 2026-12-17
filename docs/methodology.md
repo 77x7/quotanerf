@@ -37,7 +37,12 @@ Set the private Worker secret `MAINTENANCE_WEBHOOK_URL` to receive one JSON mess
 | :--- | :--- | :--- | :--- |
 | Codex CLI | `~/.codex/sessions/**/rollout-*.jsonl` (`token_count` events, converted to mutually exclusive counts) | Same file (`rate_limits`, classified by `window_minutes`, never by position) | None |
 | Claude Code | `~/.claude/projects/**/*.jsonl` (streaming `assistant` records deduplicated by `message.id`, max `output_tokens`) | Claude Code status line or a scheduled `/usage` check in a private folder | None |
+| CLIProxyAPI (opt-in, Codex and Claude) | Successful `/usage-queue` requests matched by auth index in (start, end], using exclusive token counts | Latest `/auth-files` observation per account and window. Codex uses window minutes and plan signals. Claude uses fractional utilization × 100 and the configured tier. | Management key from the specified file |
 | Antigravity CLI | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl` and T3-managed transcripts (`PLANNER_RESPONSE` steps) | `agy usage --json` (fallback: `agy -p "/usage" --output-format json`) | None |
+
+CLIProxyAPI sync pops usage records. Enable usage statistics, reserve the queue for one reader and set retention to at least the polling interval ([setup](../README.md#use-cliproxyapi-for-codex-and-claude-code)). The first poll, a reset, a missing account, an expired cursor or a change without matching usage cannot produce a report. A full 10,000-record batch is treated as potentially truncated and invalidates the cursor. The queue has no sequence numbers, so partial loss to another consumer cannot be detected reliably.
+
+For example, a Claude reading of 0.25 followed by 0.28 with the same reset gives a 3 percentage point change. Only requests for that account in the interval contribute tokens. Account matching stays local. Reports use the existing fields, machine ID and reporter key. The limit of one accepted vote per contributor, provider, plan, window and hour still applies.
 
 ## Comparing installations and confirming a change
 

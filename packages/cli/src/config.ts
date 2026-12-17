@@ -26,6 +26,11 @@ export const CliConfig = Schema.Struct({
   machine_id: Schema.NonEmptyString,
   api_base_url: Schema.NonEmptyString,
   sharing_enabled: Schema.Boolean,
+  proxy: Schema.optionalKey(Schema.Struct({
+    url: Schema.NonEmptyString,
+    key_file: Schema.NonEmptyString,
+    retention_seconds: Schema.Int,
+  })),
   auto_updates: Schema.optionalKey(Schema.Boolean),
   plan_tiers: ProviderTierMap,
   claude_original_statusline: Schema.optionalKey(Schema.String),
@@ -98,7 +103,16 @@ export const PendingUploadEntry = Schema.Struct({
 });
 export interface PendingUploadEntry extends Schema.Schema.Type<typeof PendingUploadEntry> {}
 
+export const ProxyCursor = Schema.Struct({
+  checked_ms: Schema.Finite,
+  snapshots: Schema.Record(Schema.String, StoredQuotaAnchor),
+  trailing: Schema.Record(Schema.String, Schema.Array(StoredTurnEvent)),
+  preview: Schema.Array(PendingUploadEntry),
+});
+export interface ProxyCursor extends Schema.Schema.Type<typeof ProxyCursor> {}
+
 export const CliState = Schema.Struct({
+  proxy: Schema.optionalKey(ProxyCursor),
   claude_probe: Schema.optionalKey(Schema.Struct({ checked_ms: Schema.Finite, outcome: Schema.String })),
   last_quota_ms: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
   version: Schema.Literal(1),
