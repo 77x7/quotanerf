@@ -397,13 +397,22 @@ export function FramelessTrendChart({
       minY + ((maxY - minY) * i) / (yTickCount - 1),
     );
 
+    const spanMs = maxTs - minTs;
+    const subDaySpan = spanMs > 0 && spanMs < 36 * 60 * 60 * 1000;
     const xFracs = minTs === maxTs ? [0.5] : expanded && W >= 480 ? [0, 0.25, 0.5, 0.75, 1] : [0, 0.5, 1];
-    const xTicks = xFracs.map((frac) => {
-      const t = minTs + (maxTs - minTs) * frac;
+    const xTicks = xFracs.map((frac, idx) => {
+      const t = minTs + spanMs * frac;
       const d = new Date(t);
+      const hh = String(d.getUTCHours()).padStart(2, "0");
+      const mm = String(d.getUTCMinutes()).padStart(2, "0");
+      const label = subDaySpan
+        ? idx === 0
+          ? `${monthUtc.format(d)} ${d.getUTCDate()}, ${hh}:${mm}`
+          : `${hh}:${mm} UTC`
+        : `${monthUtc.format(d)} ${d.getUTCDate()}`;
       return {
         x: xOf(t),
-        label: `${monthUtc.format(d)} ${d.getUTCDate()}`,
+        label,
         anchor: frac === 0 ? "start" : frac === 1 ? "end" : "middle",
       } as const;
     });

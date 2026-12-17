@@ -652,8 +652,11 @@ export function VariantStudio(props: StudioProps) {
   const { request, demoSeries } = studioSource(props);
   const summaries = request.status === "ready" ? request.summaries : [];
   const [windowType, setWindowType] = useState<WindowType>("5h");
-  const [selectedProvider, setSelectedProvider] = useState<Provider>("claude");
-  const [selectedTier, setSelectedTier] = useState<PlanTier>("claude_max_200");
+  const [selection, setSelection] = useState<{ provider: Provider; tier: PlanTier; userPicked: boolean }>({
+    provider: "claude",
+    tier: "claude_max_200",
+    userPicked: false,
+  });
   const [openPanel, setOpenPanel] = useState<OpenPanel>(initialTakeover ? "history" : null);
   const [takeover, setTakeover] = useState<boolean>(initialTakeover);
   const [panelVisible, setPanelVisible] = useState(initialTakeover);
@@ -712,8 +715,20 @@ export function VariantStudio(props: StudioProps) {
     [windowType, summaries],
   );
 
+  // Before the user clicks a plan, default to the first populated tier for the
+  // initial provider so the highlighted row and center verdict always match.
+  const autoRow =
+    !selection.userPicked && request.status === "ready"
+      ? summariesForWindow.find((r) => r.provider === selection.provider && r.plan_tier === selection.tier) ??
+        summariesForWindow.find((r) => r.provider === selection.provider) ??
+        summariesForWindow[0]
+      : undefined;
+  const selectedProvider = autoRow?.provider ?? selection.provider;
+  const selectedTier = autoRow?.plan_tier ?? selection.tier;
+
   const providerRows = summariesForWindow.filter((row) => row.provider === selectedProvider);
-  const activeSummary = providerRows.find((row) => row.plan_tier === selectedTier) ?? providerRows[0];
+  // Never silently fall back to a different tier when the user selected a specific plan.
+  const activeSummary = providerRows.find((row) => row.plan_tier === selectedTier);
   const charts = useLiveCharts(live ? activeSummary : undefined, range, openPanel === "busy");
 
   const selected = useMemo(() => {
@@ -728,8 +743,7 @@ export function VariantStudio(props: StudioProps) {
   const showTierPicker = takeover && providerRows.length > 1;
 
   const selectTier = (provider: Provider, tier: PlanTier) => {
-    setSelectedProvider(provider);
-    setSelectedTier(tier);
+    setSelection({ provider, tier, userPicked: true });
   };
 
   function togglePanel(panel: NonNullable<OpenPanel>) {
@@ -878,7 +892,7 @@ export function VariantStudio(props: StudioProps) {
                           key={meta.tier}
                           type="button"
                           aria-pressed={sel}
-                          onClick={() => setSelectedTier(meta.tier)}
+                          onClick={() => selectTier(selectedProvider, meta.tier)}
                           className="qn-plan-row inline-flex min-h-[32px] cursor-pointer items-center gap-2 rounded-[5px] border-0 px-2.5 text-[13px]"
                         >
                           <span style={{ fontWeight: sel ? 500 : 400 }}>
@@ -993,10 +1007,12 @@ export function VariantStudio(props: StudioProps) {
                           );
                           const selected = provider === selectedProvider && meta.tier === selectedTier;
                           const metrics = row ? getConsistentMetrics(row) : null;
-                          const weekly = metrics ? fmtDeltaWhole(metrics.changePct) : "-";
-                          const daily = row
-                            ? fmtDeltaWhole(live ? row.delta_vs_yesterday_pct : props.data.yesterday(row))
-                            : "-";
+                          const hasMultiUserDelta = !live || (row !== undefined && row.unique_contributors_7d >= 2);
+                          const weekly = metrics && hasMultiUserDelta ? fmtDeltaWhole(metrics.changePct) : "-";
+                          const daily =
+                            row && hasMultiUserDelta
+                              ? fmtDeltaWhole(live ? row.delta_vs_yesterday_pct : props.data.yesterday(row))
+                              : "-";
                           const nowVal = metrics ? fmtUsdCompact(metrics.currentUsd) : "-";
                           return (
                             <button
