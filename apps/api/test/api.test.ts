@@ -92,6 +92,22 @@ const SnapshotsListSchema = Schema.Struct({
 
 
 describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
+  it("reads community history in time order without a full scan or temporary sort", () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    try {
+      const plan = sqlite.db.prepare(`
+        EXPLAIN QUERY PLAN SELECT * FROM raw_bursts
+        WHERE is_canary = 0 AND bucket_utc >= ?
+        ORDER BY bucket_utc, start_ts
+      `).all("2026-11-15T00:00:00Z");
+      const steps = plan.map(row => row["detail"]).join("\n");
+      expect(steps).toContain("SEARCH raw_bursts");
+      expect(steps).not.toContain("TEMP B-TREE");
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it("quarantines synchronized copies without suppressing unrelated installations", () => {
     const report = (id: string, day: number, input: number) => ({
       ...makeBurstPayload(), id: id+day, contributor_hash:id, status:"accepted" as const,

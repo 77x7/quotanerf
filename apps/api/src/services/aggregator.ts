@@ -637,7 +637,8 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
     { concurrency: 2 },
   );
 
-  const bursts = catalog.priced(eligibleReports(rawBursts, nowIso)).filter(b => b.bucket_utc >= since);
+  const weights = reporterWeights(rawBursts, nowIso);
+  const bursts = catalog.priced(eligibleReports(rawBursts, nowIso, weights)).filter(b => b.bucket_utc >= since);
   // Older hours may predate this catalog and lie outside the hourly rebuild.
   const currentRows = new Map(rows.map(row => [row.bucket_utc, row]));
   const points = Array.from(groupByBucket(bursts), ([hour, group]) =>
@@ -648,7 +649,7 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   const since7d = shiftIsoHours(nowIso, -7 * 24);
   const since6h = shiftIsoHours(nowIso, -6);
   const summary = buildProviderTierSummary(
-    params.provider, params.planTier, params.windowType, reporterWeights(rawBursts, nowIso),
+    params.provider, params.planTier, params.windowType, weights,
     bursts.filter(b => b.bucket_utc >= since7d), bursts.filter(b => b.bucket_utc >= since6h), null, nowIso,
   );
   const response: TimeseriesResponse = {
