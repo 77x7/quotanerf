@@ -123,3 +123,45 @@ func TestClaudeProbeOnboardingAndSpinnerStability(t *testing.T) {
 		t.Fatal("unexpected match for differing or empty samples")
 	}
 }
+
+func TestDeliverPrunesInvalidQueuedReports(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	logPath := filepath.Join(dir, "sent-log.jsonl")
+	validReport := Report{
+		SchemaVersion: 1, Provider: "antigravity", PlanTier: "google_ai_pro_20",
+		Model: "gemini-4-neon-medium", ReasoningEffort: "unknown", CliVersion: "1.5.32",
+		WindowType: "5h", WindowResetsAtBucket: "2026-12-17T20:00:00Z",
+		BucketUtc: "2026-12-17T17:00:00Z", StartTs: "2026-12-17T17:00:00Z",
+		EndTs: "2026-12-17T17:15:00Z", MachineID: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+		DeltaPct: 3.5, DeltaInputTokens: 1000, Turns: 2,
+	}
+	poisonReport := validReport
+	poisonReport.Provider = "claude"
+	poisonReport.PlanTier = "claude_team" // retired tier
+
+	s := State{
+		Version: 1,
+		PendingUploads: []Entry{
+			{Key: "poison", Payload: poisonReport},
+			{Key: "good", Payload: validReport},
+		},
+	}
+	received := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Bursts []Report }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		received = len(body.Bursts)
+		fmt.Fprint(w, `{"accepted":1,"excluded":0,"diagnostics":0,"outcomes":[{"index":0,"status":"accepted"}]}`)
+	}))
+	defer server.Close()
+	if err := s.deliver(server.URL, "302e020100300506032b6570042204200101010101010101010101010101010101010101010101010101010101010101", statePath, logPath); err != nil {
+		t.Fatalf("deliver failed: %v", err)
+	}
+	if received != 1 || len(s.PendingUploads) != 0 {
+		t.Fatalf("expected 1 valid report delivered and queue empty, got received=%d pending=%d", received, len(s.PendingUploads))
+	}
+}

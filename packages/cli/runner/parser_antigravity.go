@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aymanbagabas/go-pty"
 )
 
 var (
@@ -461,6 +463,76 @@ func probeAgyLocalServerTier() string {
 	return ""
 }
 
+// probeAgyStatusLinePlan runs agy briefly in a background PTY with a temporary
+// --settings statusLine pointing at this binary (--agy-status), so T3 Code and
+// headless agy users get agy-plan.json populated without opening agy manually
+// or modifying their settings.json. Throttled to once per 6 hours.
+func probeAgyStatusLinePlan(agyBin, dir string) {
+	if agyBin == "" || dir == "" {
+		return
+	}
+	stampFile := filepath.Join(dir, "agy-plan-probe.ts")
+	if info, err := os.Stat(stampFile); err == nil && time.Since(info.ModTime()) < 6*time.Hour {
+		return
+	}
+	_ = os.WriteFile(stampFile, []byte(time.Now().UTC().Format(time.RFC3339)), 0600)
+
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return
+	}
+	var cmdStr string
+	if runtime.GOOS == "windows" {
+		cmdStr = fmt.Sprintf(`"%s" --agy-status`, exe)
+	} else {
+		cmdStr = fmt.Sprintf("'%s' --agy-status", strings.ReplaceAll(exe, "'", "'\\''"))
+	}
+	settingsJSON, err := json.Marshal(map[string]any{
+		"statusLine": map[string]any{
+			"type":    "command",
+			"command": cmdStr,
+		},
+	})
+	if err != nil {
+		return
+	}
+	terminal, err := pty.New()
+	if err != nil {
+		return
+	}
+	defer terminal.Close()
+	_ = terminal.Resize(120, 30)
+	cmd := terminal.Command(agyBin, "--settings", string(settingsJSON))
+	cmd.Dir = dir
+	if cmd.Start() != nil {
+		return
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	go func() { _, _ = io.Copy(io.Discard, terminal) }()
+
+	planFile := filepath.Join(dir, "agy-plan.json")
+	var beforeMod time.Time
+	if info, err := os.Stat(planFile); err == nil {
+		beforeMod = info.ModTime()
+	}
+	deadline := time.After(8 * time.Second)
+	tick := time.NewTicker(300 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-deadline:
+			return
+		case <-tick.C:
+			if info, err := os.Stat(planFile); err == nil && info.ModTime().After(beforeMod) {
+				return
+			}
+		}
+	}
+}
+
 // pollAgyUsageCli queries the local agy CLI for current quota usage and appends
 // settled samples to quotaFilePath. Absent or failing CLIs are ignored cleanly;
 // only safePath violations are returned as errors.
@@ -520,9 +592,16 @@ func pollAgyUsageCli(quotaFilePath string) error {
 		stdout = fallbackOut
 	}
 
-	quotas := parseAgyUsageOutput(stdout, nowIso, cliVersion, filepath.Dir(quotaFilePath))
+	dataDir := filepath.Dir(quotaFilePath)
+	quotas := parseAgyUsageOutput(stdout, nowIso, cliVersion, dataDir)
 	if len(quotas) > 0 && quotas[0].DetectedPlanTier == "" {
-		if tier := probeAgyLocalServerTier(); tier != "" {
+		tier := probeAgyLocalServerTier()
+		if tier == "" {
+			probeAgyStatusLinePlan(agyBin, dataDir)
+			if reparsed := parseAgyUsageOutput(stdout, nowIso, cliVersion, dataDir); len(reparsed) > 0 && reparsed[0].DetectedPlanTier != "" {
+				quotas = reparsed
+			}
+		} else {
 			for i := range quotas {
 				quotas[i].DetectedPlanTier = tier
 			}
@@ -680,7 +759,11 @@ func scanAntigravityLogs(
 	chunkBuf []byte,
 ) ([]Turn, []Quota, error) {
 	var allTranscripts []string
-	for _, root := range slices.Compact([]string{p.AntigravityBrainDir, managedBrain(p.HomeDir)}) {
+	appBrain := ""
+	if p.HomeDir != "" {
+		appBrain = filepath.Join(p.HomeDir, ".gemini", "antigravity", "brain")
+	}
+	for _, root := range slices.Compact([]string{p.AntigravityBrainDir, appBrain, managedBrain(p.HomeDir)}) {
 		files, err := walkMatchingFiles(root, func(_ string, name string) bool { return name == "transcript_full.jsonl" || name == "transcript.jsonl" })
 		if err != nil {
 			return nil, nil, err

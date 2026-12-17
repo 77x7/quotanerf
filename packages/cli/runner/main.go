@@ -132,13 +132,24 @@ func (s *State) deliver(endpoint, token, statePath, logPath string) error {
 			}
 		},
 	}
+	// Drop permanently invalid queued entries (for example retired plan tiers from
+	// an older collector version) so one bad report cannot wedge later uploads.
+	validUploads := s.PendingUploads[:0]
+	for _, item := range s.PendingUploads {
+		if item.Payload.valid() {
+			validUploads = append(validUploads, item)
+		}
+	}
+	if len(validUploads) != len(s.PendingUploads) {
+		s.PendingUploads = validUploads
+		if err := s.save(statePath); err != nil {
+			return err
+		}
+	}
 	for len(s.PendingUploads) > 0 {
 		batch := s.PendingUploads[:min(32, len(s.PendingUploads))]
 		reports := make([]Report, len(batch))
 		for i, item := range batch {
-			if !item.Payload.valid() {
-				return errors.New("invalid report, nothing sent for this batch")
-			}
 			reports[i] = item.Payload
 		}
 		status, err := post(client, endpoint, token, reports)
