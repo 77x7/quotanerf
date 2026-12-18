@@ -1,3 +1,4 @@
+import { pollProxy } from "./proxy.ts";
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
@@ -167,12 +168,15 @@ export async function collectionHealth(paths: CliPaths, config: CliConfig, detec
       .sort((a, b) => b.timestamp_ms - a.timestamp_ms)[0];
     const sample = state.last_quota_ms?.[provider] ?? anchor?.timestamp_ms;
     const queued = state.pending_uploads.filter(entry => entry.payload.provider === provider).length;
-    const tier = config.plan_tiers[provider] ?? anchor?.detected_plan_tier;
+    const tier = config.proxy && provider !== "antigravity"
+      ? undefined
+      : config.plan_tiers[provider] ?? anchor?.detected_plan_tier;
     const probe = provider === "claude" ? state.claude_probe : undefined;
     const advice = probe && probe.checked_ms >= (sample ?? 0) ? probeAdvice.get(probe.outcome) : undefined;
     function reason() {
       if (!config.sharing_enabled) return "Sharing is paused.";
       if (queued) return "Reports are waiting for upload. Check the network and run quotanerf sync.";
+      if (config.proxy && provider !== "antigravity") return "CLIProxyAPI enabled. Local session scanning skipped.";
       if (advice) return advice;
       if (source === "not_detected") return "No CLI or usage logs found.";
       if (!sample) return "Waiting for a quota reading.";
@@ -301,6 +305,7 @@ function toStoredAnchor(q: QuotaSnapshotEvent): StoredQuotaAnchor {
 }
 
 export interface FullLocalScanResult {
+  readonly proxyAccounts?: number | undefined;
   readonly config: CliConfig;
   readonly state: CliState;
   readonly scans: ReadonlyArray<ProviderScanResult>;
@@ -337,8 +342,9 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
   const targetProviders = options.providers ?? PROVIDERS;
   const targetSet = new Set<Provider>(targetProviders);
 
-  const scans = await Promise.all(
-    targetProviders.map((provider) =>
+  const local = targetProviders.filter(p => !config.proxy || p === "antigravity");
+  const scans: ProviderScanResult[] = await Promise.all(
+    local.map((provider) =>
       scanSingleProvider({
         provider,
         paths: options.paths,
@@ -422,11 +428,41 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
     last_sync_at: formatUtcIso(),
   };
 
-  if (!isDryRun) {
-    await writeState(options.paths, nextState);
-  }
+  const result = { config, state: nextState, scans, bursts: newlyBuilt };
+  const collected = local.length === targetProviders.length ? result : await withProxy(options, state, result);
+  if (!isDryRun) await writeState(options.paths, collected.state);
+  return collected;
+}
 
-  return { config, state: nextState, scans, bursts: newlyBuilt };
+async function withProxy(options: ScanLocalOptions, state: CliState, local: FullLocalScanResult): Promise<FullLocalScanResult> {
+  const dry = options.dryRun === true;
+  const proxy = await pollProxy(local.config, state.proxy, dry, async () => {
+    // A failed pop must invalidate the previous interval even if the process exits.
+    const { proxy: previous, ...rest } = state;
+    if (previous) await writeState(options.paths, rest);
+  });
+  if (!proxy) return local;
+  const targets = options.providers ?? PROVIDERS;
+  const scans = [...local.scans];
+  const lastQuota = { ...local.state.last_quota_ms };
+  for (const provider of targets) {
+    if (provider === "antigravity") continue;
+    const quotas = Object.values(proxy.cursor?.snapshots ?? {}).filter(q => q.provider === provider);
+    scans.push({ provider, quotas, turns: [], bytesRead: 0, filesScanned: 0 });
+    for (const q of quotas) lastQuota[provider] = Math.max(lastQuota[provider] ?? 0, q.timestamp_ms);
+  }
+  const seen = new Set(local.state.emitted_burst_keys);
+  const entries = (proxy.cursor?.preview ?? []).filter(e => targets.includes(e.payload.provider) && !seen.has(e.key));
+  const { proxy: _stale, ...rest } = local.state;
+  const next = proxy.cursor ? { ...rest, proxy: proxy.cursor } : rest;
+  return {
+    config: local.config, scans, proxyAccounts: proxy.accounts, bursts: [...local.bursts, ...entries],
+    state: {
+      ...next, last_quota_ms: lastQuota,
+      emitted_burst_keys: [...seen, ...entries.map(e => e.key)],
+      pending_uploads: dry ? [] : [...next.pending_uploads, ...entries],
+    },
+  };
 }
 
 /**

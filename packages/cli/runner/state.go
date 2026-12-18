@@ -91,7 +91,25 @@ type Entry struct {
 	Payload Report `json:"payload"`
 }
 
+type proxyConfig struct {
+	ClaudePlans map[string]string `json:"claude_plans,omitempty"`
+	EnabledAt   int64             `json:"enabled_at"`
+	URL         string            `json:"url"`
+	KeyFile     string            `json:"key_file"`
+	Retention   int64             `json:"retention_seconds"`
+}
+
+type proxyCursor struct {
+	Success     map[string]int64  `json:"success"`
+	DroppedRows int               `json:"dropped_rows"`
+	Checked     int64             `json:"checked_ms"`
+	Snapshots   map[string]Quota  `json:"snapshots"`
+	Trailing    map[string][]Turn `json:"trailing"`
+	Preview     []Entry           `json:"preview"`
+}
+
 type State struct {
+	Proxy            *proxyCursor     `json:"proxy,omitempty"`
 	ClaudeProbe      *claudeProbe     `json:"claude_probe,omitempty"`
 	LastQuotaMs      map[string]int64 `json:"last_quota_ms,omitempty"`
 	Version          int              `json:"version"`
@@ -107,6 +125,7 @@ type State struct {
 }
 
 type Config struct {
+	Proxy          *proxyConfig      `json:"proxy,omitempty"`
 	AutoUpdates    *bool             `json:"auto_updates"`
 	Version        int               `json:"version"`
 	MachineID      string            `json:"machine_id"`

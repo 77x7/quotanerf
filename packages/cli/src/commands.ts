@@ -22,6 +22,8 @@ import {
   clearSigningKey,
   readConfig,
   readSigningKey,
+  readState,
+  writeState,
   writeConfig,
   writeSigningKey,
 } from "./config.ts";
@@ -32,6 +34,7 @@ import {
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
 } from "./parsers/claude.ts";
+import { proxyUrl, checkProxyKeyFile } from "./proxy.ts";
 import { resolveCliPaths, type CliPaths } from "./paths.ts";
 import {
   acknowledgePendingUploads,
@@ -105,6 +108,7 @@ async function runDryRunInspect(paths: CliPaths, io: CliIo, providerArg?: string
     JSON.stringify(
       {
         dry_run: true,
+        proxy_accounts: scan.proxyAccounts,
         sharing_enabled: scan.config.sharing_enabled,
         endpoint: `${scan.config.api_base_url.replace(/\/+$/, "")}/api/v1/ingest`,
         payload_count: payloads.length,
@@ -234,7 +238,7 @@ async function runInitCommand(
   let nextConfig = { ...existing, api_base_url: nextApiUrl };
   const shouldInstallHook = options.installClaudeHook || (!options.noInput && io.isTty &&
     hasClaude(detected));
-  if (shouldInstallHook) nextConfig = await configureClaude(paths, nextConfig, io);
+  if (!existing.proxy && shouldInstallHook) nextConfig = await configureClaude(paths, nextConfig, io);
   const schedulerInstalled = await configureChecks(paths, nextConfig, options.installScheduler, detected, io);
 
   if (options.installScheduler && !schedulerInstalled) reportScheduleFailure(io);
@@ -461,6 +465,18 @@ async function maybeOfferPiExtension(paths: CliPaths, detected: readonly Detecte
   }
 }
 
+async function configureSources(paths: CliPaths, enabled: CliConfig, detected: readonly DetectedProviderCli[], io: CliIo, options: ShareCommandOptions) {
+  if (!options.provider && !options.tier) {
+    enabled = await maybeResolveAntigravityPlan(paths, enabled, detected, io);
+    if (!enabled.proxy && hasClaude(detected)) enabled = await maybeResolveClaudeTeamPlan(enabled, io);
+  }
+  if (!enabled.proxy && (!options.provider || options.provider === "claude") && hasClaude(detected)) {
+    enabled = await configureClaude(paths, enabled, io);
+  }
+  if (!enabled.proxy) await maybeOfferPiExtension(paths, detected, io, options.provider);
+  return enabled;
+}
+
 async function runShareCommand(
   paths: CliPaths,
   io: CliIo,
@@ -485,6 +501,7 @@ async function runShareCommand(
           auto_updates: config.auto_updates !== false,
           api_base_url: config.api_base_url,
           has_signing_key: key !== null,
+          proxy: proxyStatus(config),
           collection: await collectionHealth(paths, config, detected),
           harnesses: Object.fromEntries(detected.map(({ provider, source }) => [provider, source])),
           harness_notices: Object.fromEntries(detected.flatMap(d => d.notice ? [[d.provider, d.notice]] : [])),
@@ -528,14 +545,7 @@ async function runShareCommand(
   };
   const detected = await detectInstalledClis(paths);
   showHarnesses(io, detected);
-  if (!options.provider && !options.tier) {
-    enabled = await maybeResolveAntigravityPlan(paths, enabled, detected, io);
-    if (hasClaude(detected)) enabled = await maybeResolveClaudeTeamPlan(enabled, io);
-  }
-  if ((!options.provider || options.provider === "claude") && hasClaude(detected)) {
-    enabled = await configureClaude(paths, enabled, io);
-  }
-  await maybeOfferPiExtension(paths, detected, io, options.provider);
+  enabled = await configureSources(paths, enabled, detected, io, options);
   const schedulerInstalled = await configureChecks(paths, enabled, !options.skipScheduler, detected, io);
 
   io.stdout("Community sharing enabled.");
@@ -617,6 +627,14 @@ async function runUninstallCommand(
   if (removedPiExtension) {
     io.stdout("Removed the QuotaNerf Pi extension.");
   }
+}
+
+function proxyStatus(config: CliConfig) {
+  return config.proxy ? {
+    enabled: true, local_scanning_skipped: ["codex", "claude"],
+    retention_seconds: config.proxy.retention_seconds, sync_consumes_usage_queue: true,
+    single_claude_fallback: config.plan_tiers.claude ?? null,
+  } : { enabled: false };
 }
 
 export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOptions): Promise<void> {
@@ -720,6 +738,45 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     },
   });
 
+  const proxyCommand = define({
+    name: "proxy",
+    description: "Manage CLIProxyAPI collection (enable | disable | status). Sync consumes the usage queue.",
+    args: {
+      url: { type: "string", description: "Management API base URL" },
+      "key-file": { type: "string", description: "File containing the management key" },
+      "retention-seconds": { type: "string", description: "Maximum poll gap in seconds (900–3600, default 3600)" },
+    },
+    run: async ctx => {
+      const action = ctx.positionals[0] === "proxy" ? ctx.positionals[1] : ctx.positionals[0];
+      const config = await readConfig(paths);
+      if (!action || action === "status") {
+        io.stdout(JSON.stringify(proxyStatus(config), null, 2));
+        return;
+      }
+      const { proxy: old, ...base } = config;
+      let next: CliConfig = base;
+      if (action === "enable") {
+        const file = ctx.values["key-file"];
+        const retention = Number(ctx.values["retention-seconds"] ?? 3600);
+        try {
+          if (!file) throw new Error();
+          const url = proxyUrl(ctx.values.url ?? "http://127.0.0.1:8317/v8/management", retention);
+          const key_file = path.resolve(file);
+          await checkProxyKeyFile(key_file);
+          next = { ...base, proxy: { url, key_file, retention_seconds: retention, enabled_at: Date.now() } };
+        } catch {
+          throw new Error("Specify --key-file, an HTTPS or loopback management URL and retention of 900–3600 seconds.");
+        }
+      } else if (action !== "disable") {
+        throw new Error("Use quotanerf proxy enable | disable | status");
+      }
+      const { proxy: cursor, ...state } = await readState(paths);
+      if (cursor || old) await writeState(paths, state);
+      await writeConfig(paths, next);
+      io.stdout(JSON.stringify(proxyStatus(next), null, 2));
+    },
+  });
+
   const shareCommand = define({
     name: "share",
     description: "Manage opt-in anonymous community sharing (enable | disable | status)",
@@ -810,6 +867,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
       stats: statsCommand,
       inspect: inspectCommand,
       sync: syncCommand,
+      proxy: proxyCommand,
       share: shareCommand,
       updates: updatesCommand,
       log: logCommand,

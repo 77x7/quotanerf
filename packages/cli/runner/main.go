@@ -229,14 +229,24 @@ func collectUsage(conf, data string, paths Paths, c Config) error {
 	if s.Version != 1 {
 		return errors.New("unsupported state version")
 	}
-	turns, quotas, _, err := scan(paths, &s)
+	turns, quotas, _, err := scanSources(paths, &s, c.Proxy != nil)
 	if err != nil {
 		return err
 	}
-	if c.SharingEnabled {
+	if c.SharingEnabled && c.Proxy == nil {
 		quotas = append(quotas, s.checkClaude(paths, c, quotas)...)
 	}
+	if c.Proxy != nil {
+		// Never settle old local anchors against proxy usage.
+		s.PendingTurns = slices.DeleteFunc(s.PendingTurns, func(t Turn) bool { return t.Provider != "antigravity" })
+		s.PendingAnchors = slices.DeleteFunc(s.PendingAnchors, func(q Quota) bool { return q.Provider != "antigravity" })
+	}
 	s.settle(c, turns, quotas)
+	if c.Proxy != nil {
+		if err := s.collectProxy(c, statePath); err != nil {
+			return err
+		}
+	}
 	if err := s.save(statePath); err != nil {
 		return err
 	}

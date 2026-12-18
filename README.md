@@ -47,6 +47,28 @@ claude code keeps your existing status line command. quotanerf wraps it to read 
 
 for antigravity, quotanerf can add a status line reader if you don't already have a custom one. the [cli guide](packages/cli/README.md) covers setup and updates.
 
+### use CLIProxyAPI for codex and claude code
+
+if several machines or accounts share a proxy, run this source on one install. it replaces local codex and claude scans, including omp and pi. antigravity still uses local data. enabling the source leaves your sharing preference unchanged.
+
+**sync consumes the proxy's entire usage queue, including records for other providers.** use it only with a dedicated queue and a single reader. another reader can silently remove part of an interval. in CLIProxyAPI, set `observability.usage.usage-statistics-enabled` to `true` and `observability.usage.redis-usage-queue-retention-seconds` to `3600`. the proxy default of 60 seconds is too short for 15-minute checks.
+
+```sh
+npx -y quotanerf proxy enable --key-file ./example-management.key
+npx -y quotanerf proxy status
+npx -y quotanerf sync
+npx -y quotanerf --dry-run
+npx -y quotanerf proxy disable
+```
+
+keep the management key in a dedicated private file readable by the scheduler. the default url is `http://127.0.0.1:8317/v8/management`. use `--url https://proxy.example.invalid` for a trusted remote proxy. quotanerf tries v0 only if the v8 credentials route returns 404. it checks the proxy's usage settings before draining the queue. `--retention-seconds` caps the time between polls (900–3600 seconds, default 3600). the shorter of that cap and the proxy's retention applies.
+
+each `proxy enable` records a new `proxy.enabled_at`. sync ignores earlier requests and uses the first quota observation at or after that time as the baseline. sync again after usage to measure a change. dry runs check metadata and show the last sync's proxy reports without consuming the queue or uploading.
+
+quotanerf detects codex and claude pro, max 5x and max 20x plans per account. for a single enabled claude account without plan metadata, it uses `plan_tiers.claude`. team seats require an explicit `claude_team_standard` or `claude_team_premium` setting. for multiple accounts, set `proxy.claude_plans` in the local config to a map from the sha256 hex digest of `claude:<auth_index>` to the corresponding tier. accounts with ambiguous plans are skipped.
+
+the same report fields leave the machine when sharing is enabled. the proxy url, management key, account identifiers and raw responses stay local. all accounts use the install's existing id and signing key.
+
 ## reading the charts
 
 if the same job used to take 2% of your quota and now takes 3%, you're spending 50% more quota on it. you'd fit about a third fewer of those jobs into a full window.

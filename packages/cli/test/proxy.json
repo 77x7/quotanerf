@@ -1,0 +1,80 @@
+{
+  "cases": [
+    {"name":"incomplete","bursts":2,"snapshots":4,"trailing":2,
+     "prior":[{"auth_index":"sample-b","timestamp":"2030-01-01T00:17:00Z","model":"prior","tokens":{"input_tokens":2,"output_tokens":0}}],
+     "rows":[
+      {"auth_index":"sample-b","timestamp":"2030-01-01T00:06:00Z","model":"zero","tokens":{"input_tokens":0,"output_tokens":0}},
+      {"auth_index":"sample-b","timestamp":"2030-01-01T00:16:00Z","model":"later","tokens":{"input_tokens":1,"output_tokens":0}}
+    ]},
+    {"name":"nullable","bursts":2,"snapshots":4,"dropped":1,"plusInput":64,"rows":[
+      {"auth_index":"sample-b","timestamp":"2030-01-01T00:06:00Z","model":"missing","tokens":{"input_tokens":1}},
+      {"auth_index":"sample-c","timestamp":"2030-01-01T00:11:00Z","model":"gpt-5.4-mini","failed":null,"reasoning_effort":null,"token_breakdown":null,"tokens":{"input_tokens":1,"output_tokens":0,"cached_tokens":null}},
+      {"timestamp":"2030-01-01T00:11:00Z","model":"unknown","tokens":{"input_tokens":1,"output_tokens":0}}
+    ]},
+    {"name":"brokenBody","bursts":0,"snapshots":0,"rows":[]},
+    {"name":"badTimestamp","plusInput":64,"bursts":2,"snapshots":4,"rows":[
+      {"auth_index":"sample-b","timestamp":"invalid","model":"bad","tokens":{"input_tokens":1,"output_tokens":0}},
+      {"auth_index":"sample-c","timestamp":"2030-01-01T04:11:00.123456789+04:00","model":"gpt-5.4-mini","tokens":{"input_tokens":1,"output_tokens":0}}
+    ],"files":[{"auth_index":"bad","disabled":"no"}]},
+    {"name":"wrongType","bursts":2,"snapshots":4,"rows":[
+      {"auth_index":"sample-b","timestamp":"2030-01-01T00:06:00Z","model":"bad","tokens":{"input_tokens":"1","output_tokens":0}}
+    ]},
+    {"name":"tie","bursts":3,"snapshots":4,"rows":[],"models":{
+      "z":{"observed_at":"2030-01-01T00:15:00Z","signals":{"anthropic-ratelimit-unified-5h-utilization":"0.30","anthropic-ratelimit-unified-5h-reset":"1893474000"}},
+      "a":{"observed_at":"2030-01-01T00:15:00Z","signals":{"anthropic-ratelimit-unified-5h-utilization":"0.28","anthropic-ratelimit-unified-5h-reset":"1893474000"}}
+    }},
+    {"name":"switchover","enabled_at":1893456600000,"bursts":0,"snapshots":4,"rows":[
+      {"timestamp":"2030-01-01T00:09:59Z","model":"old","tokens":{"input_tokens":1,"output_tokens":0}}
+    ]}
+  ],
+  "plans": [
+    {"organization_type":"claude_pro","expected":"claude_pro_20"},
+    {"rate_limit_tier":"default_claude_pro","expected":"claude_pro_20"},
+    {"organization_type":"claude_max","rate_limit_tier":"default_claude_max_5x","expected":"claude_max_100"},
+    {"organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x","expected":"claude_max_200"},
+    {"organization_type":"claude_team","rate_limit_tier":"default_claude_max_5x","expected":""},
+    {"organization_type":"claude_enterprise","expected":""},
+    {"expected":""}
+  ],
+  "counters": [
+    {"name":"gap","success":15,"reports":0},
+    {"name":"restart","success":1,"reports":0},
+    {"name":"complete","success":13,"reports":1}
+  ],
+  "usage": {"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":900},
+  "rejected": [
+    {"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":3600},
+    {"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":899}
+  ],
+  "before": [
+    {"success":10,"auth_index":"sample-a","type":"codex","model_quotas":{"demo":{"observed_at":"2030-01-01T00:00:00Z","signals":{
+      "X-Codex-Plan-Type":"pro","X-Codex-Primary-Window-Minutes":"10080","X-Codex-Primary-Used-Percent":"10","X-Codex-Primary-Reset-At":"1894060800",
+      "X-Codex-Secondary-Window-Minutes":"300","X-Codex-Secondary-Used-Percent":"20","X-Codex-Secondary-Reset-At":"1893474000"
+    }}}},
+    {"success":10,"auth_index":"sample-b","provider":"claude","model_quotas":{"demo":{"observed_at":"2030-01-01T00:00:00Z","signals":{
+      "Anthropic-Ratelimit-Unified-5h-Utilization":"0.25","Anthropic-Ratelimit-Unified-5h-Reset":"1893474000"
+    }}}},
+    {"success":10,"auth_index":"sample-c","type":"codex","id_token":{"plan_type":"plus"},"model_quotas":{"demo":{"observed_at":"2030-01-01T00:00:00Z","signals":{
+      "X-Codex-Primary-Window-Minutes":"10080","X-Codex-Primary-Used-Percent":"31","X-Codex-Primary-Reset-At":"1894060800"
+    }}}}
+  ],
+  "after": [
+    {"success":10,"auth_index":"sample-a","type":"codex","model_quotas":{"demo":{"observed_at":"2030-01-01T00:15:00Z","signals":{
+      "X-Codex-Plan-Type":"pro","X-Codex-Primary-Window-Minutes":"10080","X-Codex-Primary-Used-Percent":"14","X-Codex-Primary-Reset-At":"1894060800",
+      "X-Codex-Secondary-Window-Minutes":"300","X-Codex-Secondary-Used-Percent":"26","X-Codex-Secondary-Reset-At":"1893477600"
+    }}}},
+    {"success":10,"auth_index":"sample-b","provider":"claude","model_quotas":{"demo":{"observed_at":"2030-01-01T00:15:00Z","signals":{
+      "anthropic-ratelimit-unified-5h-utilization":"0.28","anthropic-ratelimit-unified-5h-reset":"1893474000"
+    }}}},
+    {"success":10,"auth_index":"sample-c","type":"codex","id_token":{"plan_type":"plus"},"model_quotas":{"demo":{"observed_at":"2030-01-01T00:15:00Z","signals":{
+      "X-Codex-Primary-Window-Minutes":"10080","X-Codex-Primary-Used-Percent":"37","X-Codex-Primary-Reset-At":"1894060800"
+    }}}}
+  ],
+  "rows": [
+    {"auth_index":"sample-a","timestamp":"2030-01-01T00:00:00Z","model":"ignored","tokens":{"input_tokens":999,"output_tokens":0}},
+    {"auth_index":"sample-a","timestamp":"2030-01-01T00:01:00Z","model":"gpt-5.5","reasoning_effort":"high","tokens":{"input_tokens":100,"cached_tokens":30,"output_tokens":40,"reasoning_tokens":10}},
+    {"auth_index":"sample-a","timestamp":"2030-01-01T00:15:00Z","model":"gpt-5.5","reasoning_effort":"high","tokens":{"input_tokens":20,"output_tokens":4}},
+    {"auth_index":"sample-b","timestamp":"2030-01-01T00:05:00Z","model":"claude-opus-4-6","tokens":{"input_tokens":50,"output_tokens":12,"cache_creation_tokens":7,"cache_read_tokens":9}},
+    {"auth_index":"sample-c","timestamp":"2030-01-01T00:10:00Z","model":"gpt-5.4-mini","tokens":{"input_tokens":80,"output_tokens":10},"token_breakdown":{"schema_version":2,"unclassified_tokens":0,"input":{"uncached_tokens":63,"cache_read_tokens":17,"cache_write_tokens":0},"output":{"non_reasoning_tokens":8,"reasoning_tokens":2}}}
+  ]
+}
