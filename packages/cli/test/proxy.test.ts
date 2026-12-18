@@ -290,9 +290,10 @@ it("checkpoints and delivers despite proxy 401", async () => {
   }
 });
 
-it.skipIf(process.platform === "win32")("manual sync excludes the runner and source switches during a pop", async () => {
+it("manual sync excludes the runner and source switches during a pop", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "overlap-"));
   const paths = resolveCliPaths({ homeDir: dir, configDir: dir, dataDir: dir });
+  const runner = path.join(dir, process.platform === "win32" ? "runner.exe" : "runner");
   let pops = 0;
   const server = createServer((req, res) => {
     if (req.url?.endsWith("/credentials")) return res.end(JSON.stringify({ files: fixture.before }));
@@ -303,8 +304,8 @@ it.skipIf(process.platform === "win32")("manual sync excludes the runner and sou
   let failure: Error | undefined;
   async function overlap() {
     try {
-      await promisify(execFile)("go", ["run", ".", "--collect", dir, dir], {
-        cwd: new URL("../runner/", import.meta.url), env: { ...process.env, AGY_HOME: dir },
+      await promisify(execFile)(runner, ["--collect", dir, dir], {
+        env: { ...process.env, HOME: dir, PATH: dir, AGY_HOME: dir },
       });
       await runCli(["sync", "--no-poll-agy"], { paths, io: quiet });
       await runCli(["proxy", "disable"], { paths, io: quiet });
@@ -313,6 +314,8 @@ it.skipIf(process.platform === "win32")("manual sync excludes the runner and sou
     }
   }
   try {
+    await promisify(execFile)("go", ["build", "-o", runner, "."], { cwd: new URL("../runner/", import.meta.url) });
+    await writeFile(path.join(dir, "quotanerf-sync.json"), JSON.stringify({ configDir: dir, envPath: dir }));
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
     if (!(address instanceof Object)) throw new Error("No listener");
@@ -325,6 +328,8 @@ it.skipIf(process.platform === "win32")("manual sync excludes the runner and sou
     expect(pops).toBe(1);
     expect((await readConfig(paths)).proxy).toBeDefined();
     expect((await readState(paths)).proxy).toBeDefined();
+    await runCli(["proxy", "disable"], { paths, io: quiet });
+    expect((await readConfig(paths)).proxy).toBeUndefined();
   } finally {
     server.close();
     await rm(dir, { recursive: true, force: true });

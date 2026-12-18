@@ -1,3 +1,4 @@
+import { withSyncLock } from "./sync-lock.ts";
 import { generateKeyPairSync } from "node:crypto";
 import { spawn } from "node:child_process";
 import { readFile, rm, stat } from "node:fs/promises";
@@ -727,13 +728,18 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     },
     run: async (ctx) => {
       const dryRun = ctx.values["dry-run"] === true;
-      await runSyncCommand(paths, io, {
+      const sync = () => runSyncCommand(paths, io, {
         dryRun,
         // Real scheduled syncs automatically collect Antigravity usage snapshots; dry-run stays non-polling.
         pollAgy: !dryRun && ctx.values["no-poll-agy"] !== true,
         pollOmp: !dryRun && ctx.values["no-poll-omp"] !== true,
         json: ctx.values.json === true,
       });
+      if (dryRun) await sync();
+      else if (!await withSyncLock(paths, sync)) {
+        if (ctx.values.json) io.stdout(JSON.stringify({ skipped: "busy" }));
+        else io.stderr("Sync already in progress. Skipped this run.");
+      }
     },
   });
 
@@ -763,32 +769,35 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     },
     run: async ctx => {
       const action = ctx.positionals[0] === "proxy" ? ctx.positionals[1] : ctx.positionals[0];
-      const config = await readConfig(paths);
       if (!action || action === "status") {
-        io.stdout(JSON.stringify(proxyStatus(config, (await readState(paths)).proxy_error), null, 2));
+        io.stdout(JSON.stringify(proxyStatus(await readConfig(paths), (await readState(paths)).proxy_error), null, 2));
         return;
       }
-      const { proxy: old, ...base } = config;
-      let next: CliConfig = base;
-      if (action === "enable") {
-        const file = ctx.values["key-file"];
-        const retention = Number(ctx.values["retention-seconds"] ?? 3600);
-        try {
-          if (!file) throw new Error();
-          const url = proxyUrl(ctx.values.url ?? "http://127.0.0.1:8317/v8/management", retention);
-          const key_file = path.resolve(file);
-          await checkProxyKeyFile(key_file);
-          next = { ...base, proxy: { url, key_file, retention_seconds: retention, enabled_at: Date.now() } };
-        } catch {
-          throw new Error("Specify --key-file, an HTTPS or loopback management URL and retention of 900–3600 seconds.");
+      const changed = await withSyncLock(paths, async () => {
+        const config = await readConfig(paths);
+        const { proxy: old, ...base } = config;
+        let next: CliConfig = base;
+        if (action === "enable") {
+          const file = ctx.values["key-file"];
+          const retention = Number(ctx.values["retention-seconds"] ?? 3600);
+          try {
+            if (!file) throw new Error();
+            const url = proxyUrl(ctx.values.url ?? "http://127.0.0.1:8317/v8/management", retention);
+            const key_file = path.resolve(file);
+            await checkProxyKeyFile(key_file);
+            next = { ...base, proxy: { url, key_file, retention_seconds: retention, enabled_at: Date.now() } };
+          } catch {
+            throw new Error("Specify --key-file, an HTTPS or loopback management URL and retention of 900–3600 seconds.");
+          }
+        } else if (action !== "disable") {
+          throw new Error("Use quotanerf proxy enable | disable | status");
         }
-      } else if (action !== "disable") {
-        throw new Error("Use quotanerf proxy enable | disable | status");
-      }
-      const { proxy: cursor, proxy_error: _error, ...state } = await readState(paths);
-      if (cursor || old) await writeState(paths, next.proxy ? state : resumeLocal(paths, state));
-      await writeConfig(paths, next);
-      io.stdout(JSON.stringify(proxyStatus(next), null, 2));
+        const { proxy: cursor, proxy_error: _error, ...state } = await readState(paths);
+        if (cursor || old) await writeState(paths, next.proxy ? state : resumeLocal(paths, state));
+        await writeConfig(paths, next);
+        io.stdout(JSON.stringify(proxyStatus(next), null, 2));
+      });
+      if (!changed) io.stderr("Sync in progress. Proxy settings unchanged. Retry the command.");
     },
   });
 
