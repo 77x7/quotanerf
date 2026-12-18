@@ -110,6 +110,7 @@ it("sync consumes the queue, dry-run previews without popping, and the key stays
     expect((await readState(paths)).pending_uploads).toHaveLength(3);
     await run("proxy", "disable");
     expect((await readConfig(paths)).proxy).toBeUndefined();
+    expect((await readState(paths)).pending_uploads).toEqual(state.pending_uploads);
     expect((await readState(paths)).proxy).toBeUndefined();
   } finally {
     server.close();
@@ -223,16 +224,21 @@ it("rejects unsafe settings and redirects before popping and keeps aliases priva
 
 it("keeps the baseline and later turns on invalid latest readings", () => {
   const prior = settleProxy(config, first, fixture.after, fixture.rows, start + 900000);
-  const skipped = settleProxy(config, prior, [fixture.invalidLatest], [fixture.laterRow], start + 1200000);
-  const next = settleProxy(config, skipped, [fixture.later], [], start + 1800000);
-  expect(next.preview.map(e => e.payload.delta_pct)).toEqual([6]);
+  for (const account of [fixture.invalidLatest, fixture.before[1]!]) {
+    const skipped = settleProxy(config, prior, [account], [fixture.laterRow], start + 1200000);
+    const next = settleProxy(config, skipped, [fixture.later], [], start + 1800000);
+    expect(next.preview.map(e => e.payload.delta_pct)).toEqual([6]);
+  }
+  expect(settleProxy(config, undefined, [fixture.invalidLatest], [], start).snapshots).toEqual({});
 });
 
 it("remembers rejected rows through the next settlement", () => {
   for (const row of fixture.rejections) {
     const early = settleProxy(config, undefined, fixture.after, [row], start + 1000000);
     const same = settleProxy(config, early, fixture.after, [], start + 1100000);
-    expect(settleProxy(config, same, [fixture.later], [fixture.laterRow], start + 1800000).preview).toEqual([]);
+    const next = settleProxy(config, same, [fixture.later], [fixture.laterRow], start + 1800000);
+    expect(next.preview).toEqual([]);
+    expect(next.incomplete).toEqual({});
   }
 });
 
@@ -249,6 +255,10 @@ it("disable excludes proxy-era local quotas", async () => {
     }
     const scan = await scanLocalProviders({ paths, providers: ["codex", "claude"] });
     expect(scan.scans.flatMap(s => s.quotas)).toEqual([]);
+    const ts = new Date(Date.now() + 1000).toISOString();
+    await writeFile(paths.claudeQuotaFile, JSON.stringify({ ...fixture.localQuota, ts }) + "\n", { flag: "a" });
+    const resumed = await scanLocalProviders({ paths, providers: ["claude"] });
+    expect(resumed.scans[0]?.quotas).toHaveLength(1);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

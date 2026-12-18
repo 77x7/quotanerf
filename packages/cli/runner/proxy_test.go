@@ -334,10 +334,15 @@ func TestProxyInvalidLatest(t *testing.T) {
 	c, f := loadProxyFixture(t)
 	const start = 1893456000000
 	prior := settleProxy(c, nil, f.After, nil, start+900000)
-	skipped := settleProxy(c, prior, []proxyAccount{f.InvalidLatest}, []json.RawMessage{f.LaterRow}, start+1200000)
-	next := settleProxy(c, skipped, []proxyAccount{f.Later}, nil, start+1800000)
-	if len(next.Preview) != 1 || next.Preview[0].Payload.DeltaPct != 6 {
-		t.Fatalf("wrong movement after invalid reading: %+v", next.Preview)
+	for _, account := range []proxyAccount{f.InvalidLatest, f.Before[1]} {
+		skipped := settleProxy(c, prior, []proxyAccount{account}, []json.RawMessage{f.LaterRow}, start+1200000)
+		next := settleProxy(c, skipped, []proxyAccount{f.Later}, nil, start+1800000)
+		if len(next.Preview) != 1 || next.Preview[0].Payload.DeltaPct != 6 {
+			t.Fatalf("wrong movement after invalid reading: %+v", next.Preview)
+		}
+	}
+	if len(f.InvalidLatest.snapshots(0, "claude_max_100")) != 0 {
+		t.Fatal("invalid latest reading exposed an older model")
 	}
 }
 
@@ -348,8 +353,8 @@ func TestProxyRejectedCarryover(t *testing.T) {
 		early := settleProxy(c, nil, f.After, []json.RawMessage{row}, start+1000000)
 		same := settleProxy(c, early, f.After, nil, start+1100000)
 		next := settleProxy(c, same, []proxyAccount{f.Later}, []json.RawMessage{f.LaterRow}, start+1800000)
-		if len(next.Preview) != 0 {
-			t.Errorf("reported incomplete interval for %s", row)
+		if len(next.Preview) != 0 || len(next.Incomplete) != 0 {
+			t.Errorf("did not skip exactly the affected interval for %s", row)
 		}
 	}
 }

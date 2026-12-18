@@ -441,7 +441,9 @@ func (s *State) collectProxy(c Config, statePath string) error {
 	s.Proxy = nil
 	if prev != nil {
 		if err := saveJSON(statePath, s); err != nil {
-			return err
+			// No queue request was made. A later local checkpoint can retry.
+			s.Proxy = prev
+			return errProxy
 		}
 	}
 	started := time.Now().UnixMilli()
