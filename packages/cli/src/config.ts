@@ -106,6 +106,7 @@ export const PendingUploadEntry = Schema.Struct({
 export interface PendingUploadEntry extends Schema.Schema.Type<typeof PendingUploadEntry> {}
 
 export const ProxyCursor = Schema.Struct({
+  incomplete: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.Finite))),
   checked_ms: Schema.Finite,
   success: Schema.Record(Schema.String, Schema.Int),
   dropped_rows: Schema.optionalKey(Schema.Int),

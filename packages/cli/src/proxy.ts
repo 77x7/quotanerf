@@ -89,7 +89,7 @@ function claudePlan(account: Account, fallback: CliConfig["plan_tiers"]["claude"
 }
 
 function readWindow(h: Map<string, string>, slot: string, codex: boolean, ms: number): {
-  window: "5h" | "7d"; percent: number; reset: number;
+  window: "5h" | "7d"; percent: number; reset: number; valid: boolean;
 } | undefined {
   const prefix = codex ? "x-codex-" + slot : "anthropic-ratelimit-unified-" + slot;
   const window = codex ? classifyWindowMinutes(Number(h.get(prefix + "-window-minutes"))) : slot;
@@ -97,8 +97,9 @@ function readWindow(h: Map<string, string>, slot: string, codex: boolean, ms: nu
   const raw = h.get(prefix + (codex ? "-used-percent" : "-utilization"));
   const percent = Number(raw) * (codex ? 1 : 100);
   const reset = Number(h.get(prefix + (codex ? "-reset-at" : "-reset"))) * 1000;
-  if (!raw?.trim() || !(percent >= 0 && percent <= 100 && reset > ms && reset < 1e13)) return;
-  return { window, percent, reset };
+  if (!codex && raw === undefined && !h.has(prefix + "-reset")) return;
+  const valid = !!raw?.trim() && percent >= 0 && percent <= 100 && reset > ms && reset < 1e13;
+  return { window, percent, reset, valid };
 }
 
 function observations(account: Account, enabledAt: number) {
@@ -116,17 +117,21 @@ function observations(account: Account, enabledAt: number) {
 
 function snapshots(account: Account, provider: ProxyProvider, fallback: CliConfig["plan_tiers"]["claude"], enabledAt: number) {
   const latest = new Map<string, StoredQuotaAnchor>();
+  const observed = new Map<string, number>();
   for (const { ms, signals } of observations(account, enabledAt)) {
     const h = new Map(Object.entries(signals).map(([k, v]) => [k.toLowerCase(), v.trim()]));
     const tier = provider === "codex"
       ? mapCodexPlanType(h.get("x-codex-plan-type") || account.id_token?.plan_type || undefined)
       : claudePlan(account, fallback);
-    if (!tier || !isPlanTierForProvider(provider, tier)) continue;
+
     for (const slot of provider === "codex" ? ["primary", "secondary"] : ["5h", "7d"]) {
       const reading = readWindow(h, slot, provider === "codex", ms);
-      if (!reading) continue;
+      if (!reading || (observed.get(reading.window) ?? 0) >= ms) continue;
       const { window, percent, reset } = reading;
-      if ((latest.get(window)?.timestamp_ms ?? 0) >= ms) continue;
+      // A newer invalid reading masks older models for this window.
+      observed.set(window, ms);
+      latest.delete(window);
+      if (!reading.valid || !tier || !isPlanTierForProvider(provider, tier)) continue;
       latest.set(window, {
         provider, window_type: window, used_percent: percent, detected_plan_tier: tier,
         timestamp_ms: ms, timestamp_iso: formatUtcIso(new Date(ms)), resets_at_iso: formatUtcIso(new Date(reset)),
@@ -165,7 +170,7 @@ const hasTimestamp = Schema.is(Schema.Struct({ timestamp: Schema.String }));
 
 function groupUsage(rows: readonly unknown[], enabledAt: number) {
   const usage = new Map<string, Usage[]>();
-  const incomplete = new Set<string>();
+  const incomplete = new Map<string, number[]>();
   let dropped = 0;
   for (const row of rows) {
     if (hasTimestamp(row) && Date.parse(row.timestamp) < enabledAt) continue;
@@ -174,7 +179,9 @@ function groupUsage(rows: readonly unknown[], enabledAt: number) {
       continue;
     }
     if (!isUsage(row)) {
-      incomplete.add(row.auth_index);
+      const times = incomplete.get(row.auth_index) ?? [];
+      times.push(hasTimestamp(row) ? Date.parse(row.timestamp) || 0 : 0);
+      incomplete.set(row.auth_index, times);
       continue;
     }
     if (row.failed) continue;
@@ -202,17 +209,38 @@ function accountUsage(file: Account, grouped: ReturnType<typeof groupUsage>, cur
   const account = createHash("sha256").update(provider + ":" + index).digest("hex");
   const prior = cursor?.success[account];
   const received = grouped.usage.get(index) ?? [];
-  const fresh = received.map(row => turn(row, provider)).filter(t => t !== undefined);
+  const rejected = [...(grouped.incomplete.get(index) ?? [])];
+  const fresh: StoredTurnEvent[] = [];
+  for (const row of received) {
+    const event = turn(row, provider);
+    if (event) fresh.push(event);
+    else rejected.push(Date.parse(row.timestamp) || 0);
+  }
   // Only count this poll's rows. Earlier pops can already be in both windows' trailing turns.
-  const partial = prior === undefined || file.success < prior || file.success - prior > received.length ||
-    grouped.incomplete.has(index) || fresh.length !== received.length;
-  return { provider, index, account, fresh, partial } as const;
+  const partial = prior === undefined || file.success < prior || file.success - prior > received.length;
+  return { provider, index, account, fresh, partial, rejected } as const;
+}
+
+function windowUsage(cursor: ProxyCursor | undefined, id: string, reading: StoredQuotaAnchor | undefined,
+  fresh: StoredTurnEvent[], rejected: number[], now: number) {
+  const old = cursor?.snapshots[id];
+  const q = old && (!reading || reading.timestamp_ms < old.timestamp_ms) ? old : reading;
+  if (!q) return;
+  const missing = [...(cursor?.incomplete?.[id] ?? []), ...rejected];
+  // Zero marks a request of unknown time. Consume it only on advancement.
+  const advances = old && q.timestamp_ms > old.timestamp_ms;
+  const remaining = missing.filter(ms => ms > q.timestamp_ms || (!ms && !advances));
+  const blocked = missing.some(ms => !ms || (old && ms > old.timestamp_ms && ms <= q.timestamp_ms));
+  const turns = [...(cursor?.trailing[id] ?? []), ...fresh];
+  const trailing = turns.filter(t => t.timestamp_ms > q.timestamp_ms && t.timestamp_ms >= now - MAX_BURST_SPAN_MS);
+  return { q, turns, trailing, remaining: [...new Set(remaining)], blocked };
 }
 
 // The queue pops on read. Retain only sanitized turns newer than each window's observation.
 export function settleProxy(config: CliConfig, previous: ProxyCursor | undefined, files: readonly Account[], rows: readonly unknown[], now: number): ProxyCursor {
   const success: Record<string, number> = {};
   const next: Record<string, StoredQuotaAnchor> = {};
+  const incomplete: Record<string, number[]> = {};
   const trailing: Record<string, StoredTurnEvent[]> = {};
   const preview: PendingUploadEntry[] = [];
   const proxy = config.proxy;
@@ -225,16 +253,20 @@ export function settleProxy(config: CliConfig, previous: ProxyCursor | undefined
   for (const file of files) {
     const usage = accountUsage(file, grouped, cursor);
     if (!usage) continue;
-    const { account, provider, index, fresh, partial } = usage;
+    const { account, provider, index, fresh, partial, rejected } = usage;
     success[account] = file.success;
     const fallback = proxy.claude_plans?.[account] ?? singlePlan;
-    for (const q of snapshots(file, provider, fallback, enabledAt).values()) {
-      const id = createHash("sha256").update([provider, index, q.window_type].join(":")).digest("hex");
+    const readings = snapshots(file, provider, fallback, enabledAt);
+    for (const window of ["5h", "7d"]) {
+      const id = createHash("sha256").update([provider, index, window].join(":")).digest("hex");
       const old = cursor?.snapshots[id];
-      const turns = [...(cursor?.trailing[id] ?? []), ...fresh];
+      const result = windowUsage(cursor, id, readings.get(window), fresh, rejected, now);
+      if (!result) continue;
+      const { q, turns, remaining, blocked } = result;
+      if (remaining.length) incomplete[id] = remaining;
       next[id] = q;
-      trailing[id] = turns.filter(t => t.timestamp_ms > q.timestamp_ms && t.timestamp_ms >= now - MAX_BURST_SPAN_MS);
-      if (partial || !canSettle(old, q, turns, enabledAt)) continue;
+      trailing[id] = result.trailing;
+      if (partial || blocked || !canSettle(old, q, turns, enabledAt)) continue;
       const { bursts } = buildSettledBurstsWithCarryover({
         provider: q.provider, machineId: config.machine_id, turns, quotas: [old, q],
       });
@@ -243,7 +275,7 @@ export function settleProxy(config: CliConfig, previous: ProxyCursor | undefined
       }
     }
   }
-  return { checked_ms: now, success, dropped_rows: grouped.dropped, snapshots: next, trailing, preview };
+  return { checked_ms: now, success, incomplete, dropped_rows: grouped.dropped, snapshots: next, trailing, preview };
 }
 
 const UsageSettings = Schema.fromJsonString(Schema.Struct({

@@ -100,12 +100,13 @@ type proxyConfig struct {
 }
 
 type proxyCursor struct {
-	Success     map[string]int64  `json:"success"`
-	DroppedRows int               `json:"dropped_rows"`
-	Checked     int64             `json:"checked_ms"`
-	Snapshots   map[string]Quota  `json:"snapshots"`
-	Trailing    map[string][]Turn `json:"trailing"`
-	Preview     []Entry           `json:"preview"`
+	Incomplete  map[string][]int64 `json:"incomplete,omitempty"`
+	Success     map[string]int64   `json:"success"`
+	DroppedRows int                `json:"dropped_rows"`
+	Checked     int64              `json:"checked_ms"`
+	Snapshots   map[string]Quota   `json:"snapshots"`
+	Trailing    map[string][]Turn  `json:"trailing"`
+	Preview     []Entry            `json:"preview"`
 }
 
 type State struct {
