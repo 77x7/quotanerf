@@ -92,7 +92,7 @@ type Entry struct {
 }
 
 type proxyConfig struct {
-	LockProtocol int               `json:"lock_protocol,omitempty"`
+	LockProtocol json.RawMessage   `json:"lock_protocol,omitempty"`
 	ClaudePlans  map[string]string `json:"claude_plans,omitempty"`
 	EnabledAt    int64             `json:"enabled_at"`
 	URL          string            `json:"url"`

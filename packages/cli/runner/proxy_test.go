@@ -451,3 +451,27 @@ func TestUnknownLockProtocol(t *testing.T) {
 		t.Fatal("unknown protocol accepted")
 	}
 }
+
+func TestSharedLockProtocols(t *testing.T) {
+	var fixture struct {
+		Protocols []struct {
+			Config    json.RawMessage
+			Supported bool
+		}
+	}
+	if err := readJSON("../test/proxy.json", &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range fixture.Protocols {
+		p := &proxyConfig{}
+		if err := json.Unmarshal(row.Config, p); err != nil {
+			t.Errorf("%s: %v", row.Config, err)
+			continue
+		}
+		// An empty URL stops supported protocols before any HTTP request.
+		err := (&State{}).collectProxy(Config{Proxy: p}, "")
+		if (err == errProxy) != row.Supported {
+			t.Errorf("%s: %v", row.Config, err)
+		}
+	}
+}
