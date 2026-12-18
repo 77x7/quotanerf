@@ -32,7 +32,7 @@ export const CliConfig = Schema.Struct({
     key_file: Schema.NonEmptyString,
     retention_seconds: Schema.Int,
     claude_plans: Schema.optionalKey(Schema.Record(Schema.String, PlanTier)),
-    lock_protocol: Schema.optionalKey(Schema.Int),
+    lock_protocol: Schema.optionalKey(Schema.Unknown),
     enabled_at: Schema.optionalKey(Schema.Int),
   })),
   auto_updates: Schema.optionalKey(Schema.Boolean),
@@ -163,22 +163,51 @@ export function createEmptyState(): CliState {
   };
 }
 
+async function snapshot(file: string) {
+  assertPathNotCredential(file);
+  const raw = await readFile(file, "utf8").catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  return { raw, hash: raw === undefined ? null : contentHash(raw) };
+}
+
+export async function loadConfig(paths: CliPaths) {
+  const { raw, hash } = await snapshot(paths.configFile);
+  const parsed = Schema.decodeUnknownOption(ConfigJsonCodec)(raw);
+  return { config: Option.isSome(parsed) ? parsed.value : createDefaultConfig(), hash };
+}
+
 export async function readConfig(paths: CliPaths): Promise<CliConfig> {
   assertPathNotCredential(paths.configFile);
   try {
-    const raw = await readFile(paths.configFile, "utf8");
-    const parsed = Schema.decodeUnknownOption(ConfigJsonCodec)(raw);
-    if (Option.isSome(parsed)) return parsed.value;
-    return createDefaultConfig();
+    return (await loadConfig(paths)).config;
   } catch {
     return createDefaultConfig();
   }
 }
 
-export async function writeConfig(paths: CliPaths, config: CliConfig): Promise<void> {
+interface CommitGuard {
+  lock: SyncLock | undefined;
+  expected: string | null;
+}
+
+async function checkCommit(file: string, guard: CommitGuard, switching: boolean) {
+  const held = await guard.lock?.held();
+  // A sync may need to save a drained queue after losing the helper.
+  // Source switches always compare the loaded bytes, even with a live lock.
+  if ((switching || !held) && (await snapshot(file)).hash !== guard.expected) {
+    throw new Error(`${path.basename(file)} changed. Aborting without overwriting it.`);
+  }
+  if (switching && guard.lock && !held) throw new Error("Sync lock lost. Retry the command.");
+}
+
+export async function writeConfig(paths: CliPaths, config: CliConfig, guard?: CommitGuard): Promise<void> {
   assertPathNotCredential(paths.configFile);
   await mkdir(paths.configDir, { recursive: true });
-  await writeFile(paths.configFile, JSON.stringify(config, null, 2) + "\n", "utf8");
+  const raw = JSON.stringify(config, null, 2) + "\n";
+  if (guard) await checkCommit(paths.configFile, guard, true);
+  await writeFile(paths.configFile, raw, "utf8");
 }
 
 export async function readSigningKey(paths: CliPaths): Promise<string | null> {
@@ -206,24 +235,20 @@ export async function readState(paths: CliPaths): Promise<CliState> {
   return (await loadState(paths)).state;
 }
 
-function stateHash(raw: string) {
+function contentHash(raw: string) {
   return createHash("sha256").update(raw).digest("hex");
 }
 
 export async function loadState(paths: CliPaths) {
-  assertPathNotCredential(paths.stateFile);
-  const raw = await readFile(paths.stateFile, "utf8").catch(error => {
-    if (error.code !== "ENOENT") throw error;
-    return undefined;
-  });
+  const { raw, hash } = await snapshot(paths.stateFile);
   const parsed = Schema.decodeUnknownOption(StateJsonCodec)(raw);
   return {
     state: Option.isSome(parsed) ? parsed.value : createEmptyState(),
-    hash: raw === undefined ? null : stateHash(raw),
+    hash,
   };
 }
 
-export async function writeState(paths: CliPaths, state: CliState, lock?: SyncLock, expected?: string | null): Promise<string> {
+export async function writeState(paths: CliPaths, state: CliState, lock?: SyncLock, expected?: string | null, switching = false): Promise<string> {
   assertPathNotCredential(paths.stateFile);
   await mkdir(path.dirname(paths.stateFile), { recursive: true });
   const emittedKeys = new Set<string>(state.emitted_burst_keys.slice(-2_000));
@@ -239,11 +264,9 @@ export async function writeState(paths: CliPaths, state: CliState, lock?: SyncLo
     pending_uploads: state.pending_uploads,
   };
   const raw = JSON.stringify(persisted, null, 2) + "\n";
-  if (lock && !lock.held() && (await loadState(paths)).hash !== expected) {
-    throw new Error("Sync lock lost and state.json changed. Aborting without overwriting state.");
-  }
+  if (expected !== undefined) await checkCommit(paths.stateFile, { lock, expected }, switching);
   await writeFile(paths.stateFile, raw, "utf8");
-  return stateHash(raw);
+  return contentHash(raw);
 }
 
 export function getConfiguredPlanTier(config: CliConfig, provider: ProviderType): PlanTier | undefined {

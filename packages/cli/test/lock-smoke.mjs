@@ -5,7 +5,6 @@ import { chmod, copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
 import { createServer } from "node:http";
 import { join } from "node:path";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import fixture from "./proxy.json" with { type: "json" };
 
@@ -38,7 +37,6 @@ async function setup(t, mode) {
     if (mode === "before" && settings || !settings && ["after", "conflict"].includes(mode)) {
       process.kill(Number(await readFile(join(dir, "pid"))), "SIGKILL");
       if (mode === "conflict") await writeFile(state, '{"other":true}');
-      await delay(100);
     }
     res.end(JSON.stringify(settings ? fixture.usage : []));
   });
@@ -48,7 +46,7 @@ async function setup(t, mode) {
   const enable = ["proxy", "enable", "--url", url, "--key-file", key];
   await writeFile(config, JSON.stringify({ version: 1, machine_id: "0123456789abcdef", plan_tiers: {},
     sharing_enabled: false, scheduler_installed: true, auto_updates: false, api_base_url: url,
-    proxy: { url, key_file: key, retention_seconds: 900 } }));
+    proxy: { url, key_file: key, retention_seconds: 900, lock_protocol: 1 } }));
   const script = async body => writeFile(helper, "#!/bin/sh\necho $$ > pid\n" + body, { mode: 0o700 });
   return { dir, helper, run, script, state, config, scheduled, enable, pops: () => pops };
 }
@@ -121,3 +119,65 @@ test("stalled helper times out as busy", async t => {
   const pid = Number(await readFile(join(s.dir, "pid")));
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
+
+test("silent lock owner prevents drain", async t => {
+  const s = await setup(t);
+  await s.script("printf 1; while read -r line; do :; done");
+  const result = await s.run(sync);
+  assert.equal(s.pops(), 0);
+  assert.match(result.stderr, /lock/i);
+});
+
+for (const action of ["disable", "enable", "upgrade"]) {
+  for (const file of action === "upgrade" ? ["config"] : ["state", "config"]) {
+    test(action + " preserves competing " + file, async t => {
+      const s = await setup(t);
+      if (action === "upgrade") {
+        const config = JSON.parse(await readFile(s.config));
+        delete config.proxy.lock_protocol;
+        await writeFile(s.config, JSON.stringify(config));
+      }
+      // Enable and upgrade ping before copying. Switches also ping for state.
+      const earlier = Number(action !== "disable") + Number(file === "config" && action !== "upgrade");
+      await s.script(`printf 1
+        ${"read -r line && printf 1\n".repeat(earlier)}
+        read -r line && echo '{"other":true}' > ${file}.json
+        ${action === "disable" ? "exit" : "printf 1; while read -r line; do printf 1; done"}`);
+      const result = await s.run(action === "disable" ? disable : action === "enable" ? s.enable : sync);
+      assert.equal(result.code, 1);
+      assert.deepEqual(JSON.parse(await readFile(s[file])), { other: true });
+      assert.match(result.stderr, /changed/i);
+      assert.equal(s.pops(), 0);
+    });
+  }
+}
+
+for (const args of [sync, ["proxy", "status"]]) {
+  test(args.join(" ") + " upgrades legacy runner", async t => {
+    const s = await setup(t);
+    await copyFile(join(dist, name), s.helper);
+    await writeFile(s.scheduled, "old");
+    const config = JSON.parse(await readFile(s.config));
+    delete config.proxy.lock_protocol;
+    await writeFile(s.config, JSON.stringify(config));
+    const result = await s.run(args);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(JSON.parse(await readFile(s.config)).proxy.lock_protocol, 1);
+    assert.ok((await readFile(s.scheduled)).equals(await readFile(s.helper)));
+    assert.equal(s.pops(), args === sync ? 1 : 0);
+  });
+}
+
+for (const row of fixture.protocols) {
+  test("CLI protocol " + JSON.stringify(row.config), async t => {
+    const s = await setup(t);
+    await copyFile(join(dist, name), s.helper);
+    const config = JSON.parse(await readFile(s.config));
+    delete config.proxy.lock_protocol;
+    Object.assign(config.proxy, row.config);
+    await writeFile(s.config, JSON.stringify(config));
+    const result = await s.run(sync);
+    assert.equal(s.pops(), row.supported ? 1 : 0);
+    if (!row.supported) assert.match(result.stderr, /unsupported proxy lock protocol/i);
+  });
+}

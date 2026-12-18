@@ -65,7 +65,9 @@ keep the management key in a dedicated private file readable by the scheduler. t
 
 each `proxy enable` records a new `proxy.enabled_at`. sync ignores earlier requests and uses the first quota observation at or after that time as the baseline. sync again after usage to measure a change. dry runs check metadata and show the last sync's proxy reports without consuming the queue or uploading.
 
-keep the data directory on a local filesystem. file locks (`flock`) can be advisory or unreliable on NFS, SMB and FUSE mounts. manual and scheduled syncs share a lock. an overlapping sync skips that run. the CLI treats a lock helper that does not respond within 10 seconds as busy. a busy proxy switch exits with an error. retry when the sync finishes.
+if you enabled proxy mode with 0.1.22, your next manual `quotanerf sync` or `quotanerf proxy enable` refreshes the scheduled runner and activates the shared lock, even with automatic updates off. `quotanerf proxy status` also performs this upgrade without consuming the queue. let any old scheduled run finish first.
+
+keep the data directory on a local filesystem. file locks (`flock`) can be advisory or unreliable on NFS, SMB and FUSE mounts. manual and scheduled syncs share a lock. an overlapping sync skips that run. the CLI treats a lock helper that does not respond within 10 seconds at startup as busy. once acquired, the helper has two seconds to confirm ownership before a queue read or write to disk. a busy proxy switch exits with an error. retry when the sync finishes.
 
 proxy mode needs a native runner. enabling it refreshes the scheduled runner even with updates off. runners that encounter an unsupported lock protocol skip the proxy. if the helper is missing, sync continues with the active local sources and skips the proxy. you can still disable proxy mode. if the helper exits before the queue read, sync skips that read. after a read, sync checks for changes to the state file before saving if the lock was lost.
 

@@ -8,7 +8,7 @@ import { resolveSchedulerInvocation } from "./scheduler.ts";
 
 export interface SyncLock {
   readonly source: string;
-  readonly held: () => boolean;
+  readonly held: () => Promise<boolean>;
 }
 
 type Work = (lock: SyncLock | undefined) => Promise<void>;
@@ -45,7 +45,34 @@ export async function withSyncLock(paths: CliPaths, work: Work): Promise<boolean
 
 async function acquire(source: string, paths: CliPaths, work: Work): Promise<boolean> {
   const child = spawn(source, ["--sync-lock", paths.dataDir], { windowsHide: true });
-  const held = () => child.exitCode === null && child.signalCode === null;
+  // Checks are sequential. Retire the helper on failure so a late reply can
+  // never satisfy the next check. A write racing process death can emit EPIPE.
+  let lost = false;
+  let pending: ((ok: boolean) => void) | undefined;
+  function loseLock() {
+    lost = true;
+    pending?.(false);
+  }
+  child.stdin.on("error", loseLock);
+  child.stdout.once("end", loseLock);
+  const held = () => new Promise<boolean>(resolve => {
+    if (lost) return resolve(false);
+    const reply = (data: Buffer) => finish(data.toString() === "1");
+    const timeout = setTimeout(() => finish(false), 2000);
+    function finish(ok: boolean) {
+      clearTimeout(timeout);
+      child.stdout.off("data", reply);
+      pending = undefined;
+      if (!ok) {
+        lost = true;
+        child.kill("SIGKILL");
+      }
+      resolve(ok);
+    }
+    pending = finish;
+    child.stdout.once("data", reply);
+    child.stdin.write("ping\n");
+  });
   const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
   child.stderr.pipe(process.stderr, { end: false });
   let timer: NodeJS.Timeout | undefined;

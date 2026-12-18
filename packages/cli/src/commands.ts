@@ -22,6 +22,8 @@ import {
   type CliConfig,
   type CliState,
   clearSigningKey,
+  loadConfig,
+  loadState,
   readConfig,
   readSigningKey,
   readState,
@@ -253,11 +255,21 @@ async function runInitCommand(
   io.stdout("  quotanerf share enable Opt in to anonymous community sharing");
 }
 
+async function upgradeProxyRunner(paths: CliPaths, lock: SyncLock | undefined) {
+  if (!lock) return;
+  const { config, hash } = await loadConfig(paths);
+  if (!config.proxy || config.proxy.lock_protocol !== undefined) return;
+  if (!await lock.held()) throw new Error("Sync lock lost. Retry the command.");
+  await refreshScheduledRunner(paths, resolveSchedulerInvocation(paths, { source: lock.source }));
+  await writeConfig(paths, { ...config, proxy: { ...config.proxy, lock_protocol: 1 } }, { lock, expected: hash });
+}
+
 async function runSyncCommand(
   paths: CliPaths,
   io: CliIo,
   options: { readonly lock: SyncLock | undefined; readonly dryRun: boolean; readonly pollAgy: boolean; readonly pollOmp: boolean; readonly json: boolean },
 ): Promise<void> {
+  if (!options.dryRun) await upgradeProxyRunner(paths, options.lock);
   const scan = await scanLocalProviders({
     paths,
     lock: options.lock,
@@ -772,11 +784,15 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     run: async ctx => {
       const action = ctx.positionals[0] === "proxy" ? ctx.positionals[1] : ctx.positionals[0];
       if (!action || action === "status") {
+        const { proxy } = await readConfig(paths);
+        if (proxy && proxy.lock_protocol === undefined) {
+          await withSyncLock(paths, lock => upgradeProxyRunner(paths, lock));
+        }
         io.stdout(JSON.stringify(proxyStatus(await readConfig(paths), (await readState(paths)).proxy_error), null, 2));
         return;
       }
       const changed = await withSyncLock(paths, async lock => {
-        const config = await readConfig(paths);
+        const { config, hash } = await loadConfig(paths);
         const { proxy: old, ...base } = config;
         let next: CliConfig = base;
         if (action === "enable") {
@@ -792,15 +808,15 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
           } catch {
             throw new Error("Specify --key-file, an HTTPS or loopback management URL and retention of 900–3600 seconds.");
           }
-          if (!lock.held()) throw new Error("Sync lock lost. Retry proxy enable.");
+          if (!await lock.held()) throw new Error("Sync lock lost. Retry proxy enable.");
           await refreshScheduledRunner(paths, resolveSchedulerInvocation(paths, { source: lock.source }));
         } else if (action !== "disable") {
           throw new Error("Use quotanerf proxy enable | disable | status");
         }
-        const { proxy: cursor, proxy_error: _error, ...state } = await readState(paths);
-        if (lock && !lock.held()) throw new Error("Sync lock lost. Retry the command.");
-        if (cursor || old) await writeState(paths, next.proxy ? state : resumeLocal(paths, state));
-        await writeConfig(paths, next);
+        const loaded = await loadState(paths);
+        const { proxy: cursor, proxy_error: _error, ...state } = loaded.state;
+        if (cursor || old) await writeState(paths, next.proxy ? state : resumeLocal(paths, state), lock, loaded.hash, true);
+        await writeConfig(paths, next, { lock, expected: hash });
         io.stdout(JSON.stringify(proxyStatus(next), null, 2));
       });
       if (!changed) {

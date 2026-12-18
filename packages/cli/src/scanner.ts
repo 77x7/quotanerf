@@ -457,13 +457,13 @@ async function withProxy(options: ScanLocalOptions, state: CliState, local: Full
   if (!dry && !lock) {
     return { ...local, state: { ...local.state, proxy_error: "CLIProxyAPI skipped. Native runner unavailable on this platform." } };
   }
-  if (local.config.proxy && ![undefined, 1].includes(local.config.proxy.lock_protocol)) {
+  if (local.config.proxy && local.config.proxy.lock_protocol !== undefined && local.config.proxy.lock_protocol !== 1) {
     return { ...local, state: { ...local.state, proxy_error: "Unsupported proxy lock protocol. Update QuotaNerf." } };
   }
   let proxy;
   try {
     proxy = await pollProxy(local.config, state.proxy, dry, async () => {
-      if (!lock?.held()) return false;
+      if (!lock || !await lock.held()) return false;
       await checkpoint();
       return lock.held();
     });

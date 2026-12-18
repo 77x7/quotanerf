@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 )
@@ -42,6 +42,14 @@ func holdSyncLock(data string) error {
 	if _, err := fmt.Print("1"); err != nil {
 		return err
 	}
-	_, err = io.Copy(io.Discard, os.Stdin)
-	return err
+	input := bufio.NewScanner(os.Stdin)
+	for input.Scan() {
+		if input.Text() != "ping" {
+			return fmt.Errorf("invalid lock request")
+		}
+		if _, err := fmt.Print("1"); err != nil {
+			return err
+		}
+	}
+	return input.Err()
 }
