@@ -225,8 +225,8 @@ function windowUsage(cursor: ProxyCursor | undefined, id: string, reading: Store
   fresh: StoredTurnEvent[], rejected: number[], now: number) {
   const old = cursor?.snapshots[id];
   const q = old && (!reading || reading.timestamp_ms < old.timestamp_ms) ? old : reading;
-  if (!q) return;
   const missing = [...(cursor?.incomplete?.[id] ?? []), ...rejected];
+  if (!q) return { q, remaining: [...new Set(missing)] };
   // Zero marks a request of unknown time. Consume it only on advancement.
   const advances = old && q.timestamp_ms > old.timestamp_ms;
   const remaining = missing.filter(ms => ms > q.timestamp_ms || (!ms && !advances));
@@ -261,9 +261,9 @@ export function settleProxy(config: CliConfig, previous: ProxyCursor | undefined
       const id = createHash("sha256").update([provider, index, window].join(":")).digest("hex");
       const old = cursor?.snapshots[id];
       const result = windowUsage(cursor, id, readings.get(window), fresh, rejected, now);
-      if (!result) continue;
       const { q, turns, remaining, blocked } = result;
       if (remaining.length) incomplete[id] = remaining;
+      if (!q) continue;
       next[id] = q;
       trailing[id] = result.trailing;
       if (partial || blocked || !canSettle(old, q, turns, enabledAt)) continue;

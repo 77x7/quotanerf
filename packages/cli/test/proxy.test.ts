@@ -238,7 +238,7 @@ it("remembers rejected rows through the next settlement", () => {
     const same = settleProxy(config, early, fixture.after, [], start + 1100000);
     const next = settleProxy(config, same, [fixture.later], [fixture.laterRow], start + 1800000);
     expect(next.preview).toEqual([]);
-    expect(next.incomplete).toEqual({});
+    expect(Object.keys(next.incomplete ?? {})).toHaveLength(1); // 7d has no baseline
   }
 });
 
@@ -345,3 +345,13 @@ it("manual sync excludes the runner and source switches during a pop", async () 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+for (const row of fixture.beforeBaseline) {
+  it("rejects incomplete first interval for " + row.timestamp, () => {
+    const early = settleProxy(config, undefined, [fixture.invalidLatest], [row], start + 1200000);
+    const baseline = settleProxy(config, early, fixture.after, [], start + 1300000);
+    const next = settleProxy(config, baseline, [fixture.later], [fixture.laterRow], start + 1800000);
+    expect(next.preview).toEqual([]);
+    expect(Object.keys(next.incomplete ?? {})).toHaveLength(1); // 7d still has no baseline
+  });
+}

@@ -18,6 +18,7 @@ type proxyFixture struct {
 	InvalidLatest, Later proxyAccount
 	LaterRow, LocalQuota json.RawMessage
 	Rejections           []json.RawMessage
+	BeforeBaseline       []json.RawMessage
 	Plans                []struct {
 		Organization string `json:"organization_type"`
 		Rate         string `json:"rate_limit_tier"`
@@ -353,7 +354,7 @@ func TestProxyRejectedCarryover(t *testing.T) {
 		early := settleProxy(c, nil, f.After, []json.RawMessage{row}, start+1000000)
 		same := settleProxy(c, early, f.After, nil, start+1100000)
 		next := settleProxy(c, same, []proxyAccount{f.Later}, []json.RawMessage{f.LaterRow}, start+1800000)
-		if len(next.Preview) != 0 || len(next.Incomplete) != 0 {
+		if len(next.Preview) != 0 || len(next.Incomplete) != 1 {
 			t.Errorf("did not skip exactly the affected interval for %s", row)
 		}
 	}
@@ -410,5 +411,17 @@ func TestProxyAccessFailure(t *testing.T) {
 	var saved State
 	if err := readJSON(path, &saved); err != nil || len(saved.PendingUploads) != 0 || len(saved.Cursors) != 1 || saved.Proxy == nil || saved.Proxy.Checked != 1 || saved.ProxyError != errProxy.Error() {
 		t.Fatalf("checkpoint or delivery failed: %v %v pending=%d cursors=%d", err, collectionErr, len(saved.PendingUploads), len(saved.Cursors))
+	}
+}
+
+func TestRejectedBeforeBaseline(t *testing.T) {
+	c, f := loadProxyFixture(t)
+	for _, row := range f.BeforeBaseline {
+		early := settleProxy(c, nil, []proxyAccount{f.InvalidLatest}, []json.RawMessage{row}, 1200000)
+		baseline := settleProxy(c, early, f.After, nil, 1300000)
+		next := settleProxy(c, baseline, []proxyAccount{f.Later}, []json.RawMessage{f.LaterRow}, 1800000)
+		if len(next.Preview) != 0 || len(next.Incomplete) != 1 {
+			t.Errorf("reports=%d pending windows=%d for %s", len(next.Preview), len(next.Incomplete), row)
+		}
 	}
 }

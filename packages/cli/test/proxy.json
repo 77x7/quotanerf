@@ -1,4 +1,5 @@
 {
+  "beforeBaseline":[{"auth_index":"sample-b","timestamp":"2030-01-01T00:19:00Z"},{"auth_index":"sample-b","timestamp":"invalid"}],
   "localQuota":{"ts":"2025-01-01T00:00:00Z","window_type":"5h","used_percent":10,"resets_at":"2025-01-01T05:00:00Z"},
   "invalidLatest":{"success":10,"provider":"claude","auth_index":"sample-b","model_quotas":{
     "a":{"observed_at":"2030-01-01T00:00:00Z","signals":{"anthropic-ratelimit-unified-5h-utilization":"0.25","anthropic-ratelimit-unified-5h-reset":"1893474000"}},

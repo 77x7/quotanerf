@@ -304,9 +304,6 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.
 			if q.TimestampMs < old.TimestampMs {
 				q = old
 			}
-			if q.Provider == "" {
-				continue
-			}
 			partial := gap
 			// Zero marks an unknown time until this window advances.
 			slices.Sort(missing)
@@ -316,6 +313,9 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.
 				} else if ms == 0 || ms > old.TimestampMs {
 					partial = true
 				}
+			}
+			if q.Provider == "" {
+				continue
 			}
 			turns = append(turns, fresh...)
 			next.Snapshots[id] = q
