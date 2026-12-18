@@ -436,11 +436,17 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
 
 async function withProxy(options: ScanLocalOptions, state: CliState, local: FullLocalScanResult): Promise<FullLocalScanResult> {
   const dry = options.dryRun === true;
-  const proxy = await pollProxy(local.config, state.proxy, dry, async () => {
-    // A failed pop must invalidate the previous interval even if the process exits.
-    const { proxy: previous, ...rest } = state;
-    if (previous) await writeState(options.paths, rest);
-  });
+  let proxy;
+  try {
+    proxy = await pollProxy(local.config, state.proxy, dry, async () => {
+      // A failed pop must invalidate the previous interval even if the process exits.
+      const { proxy: previous, ...rest } = local.state;
+      if (previous) await writeState(options.paths, rest);
+    });
+  } catch (error) {
+    if (dry || !(error instanceof Error)) throw error;
+    return { ...local, state: { ...local.state, proxy_error: error.message } };
+  }
   if (!proxy) return local;
   const targets = options.providers ?? PROVIDERS;
   const scans = [...local.scans];
@@ -453,8 +459,9 @@ async function withProxy(options: ScanLocalOptions, state: CliState, local: Full
   }
   const seen = new Set(local.state.emitted_burst_keys);
   const entries = (proxy.cursor?.preview ?? []).filter(e => targets.includes(e.payload.provider) && !seen.has(e.key));
-  const { proxy: _stale, ...rest } = local.state;
-  const next = proxy.cursor ? { ...rest, proxy: proxy.cursor } : rest;
+  const { proxy: _stale, proxy_error: _error, ...rest } = local.state;
+  const next = proxy.cursor ? { ...rest, proxy: proxy.cursor } :
+    { ...rest, proxy_error: "CLIProxyAPI queue response incomplete. Starting a new baseline." };
   return {
     config: local.config, scans, proxyAccounts: proxy.accounts, bursts: [...local.bursts, ...entries],
     state: {

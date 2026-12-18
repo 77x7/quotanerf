@@ -195,8 +195,8 @@ func TestProxyCases(t *testing.T) {
 				t.Errorf("pre-enable snapshots: %d", len(previous.Snapshots))
 			}
 			s := State{Proxy: previous, LastQuotaMs: map[string]int64{}}
-			if err := s.collectProxy(c, filepath.Join(dir, "state.json")); err != nil {
-				t.Fatal(err)
+			if err := s.collectProxy(c, filepath.Join(dir, "state.json")); (err != nil) != (tc.Snapshots == 0) {
+				t.Fatalf("unexpected queue outcome: %v", err)
 			}
 			if len(s.PendingUploads) != tc.Bursts {
 				t.Fatalf("bursts: %d want %d", len(s.PendingUploads), tc.Bursts)
@@ -403,7 +403,7 @@ func TestProxyAccessFailure(t *testing.T) {
 	}
 	collectionErr := collectUsage(dir, dir, p, c)
 	var saved State
-	if err := readJSON(path, &saved); err != nil || len(saved.PendingUploads) != 0 || len(saved.Cursors) != 1 || saved.Proxy == nil || saved.Proxy.Checked != 1 {
+	if err := readJSON(path, &saved); err != nil || len(saved.PendingUploads) != 0 || len(saved.Cursors) != 1 || saved.Proxy == nil || saved.Proxy.Checked != 1 || saved.ProxyError != errProxy.Error() {
 		t.Fatalf("checkpoint or delivery failed: %v %v pending=%d cursors=%d", err, collectionErr, len(saved.PendingUploads), len(saved.Cursors))
 	}
 }

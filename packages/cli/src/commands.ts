@@ -262,6 +262,7 @@ async function runSyncCommand(
     pollAgy: options.pollAgy,
     pollOmp: options.pollOmp,
   });
+  if (!options.dryRun && scan.state.proxy_error) io.stderr(scan.state.proxy_error);
   const pendingEntries = options.dryRun
     ? scan.bursts.map((b) => ({ key: b.key, payload: b.payload }))
     : scan.state.pending_uploads;
@@ -501,7 +502,7 @@ async function runShareCommand(
           auto_updates: config.auto_updates !== false,
           api_base_url: config.api_base_url,
           has_signing_key: key !== null,
-          proxy: proxyStatus(config),
+          proxy: proxyStatus(config, (await readState(paths)).proxy_error),
           collection: await collectionHealth(paths, config, detected),
           harnesses: Object.fromEntries(detected.map(({ provider, source }) => [provider, source])),
           harness_notices: Object.fromEntries(detected.flatMap(d => d.notice ? [[d.provider, d.notice]] : [])),
@@ -629,9 +630,9 @@ async function runUninstallCommand(
   }
 }
 
-function proxyStatus(config: CliConfig) {
+function proxyStatus(config: CliConfig, last_error?: string) {
   return config.proxy ? {
-    enabled: true, local_scanning_skipped: ["codex", "claude"],
+    enabled: true, last_error, local_scanning_skipped: ["codex", "claude"],
     retention_seconds: config.proxy.retention_seconds, sync_consumes_usage_queue: true,
     single_claude_fallback: config.plan_tiers.claude ?? null,
   } : { enabled: false };
@@ -750,7 +751,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
       const action = ctx.positionals[0] === "proxy" ? ctx.positionals[1] : ctx.positionals[0];
       const config = await readConfig(paths);
       if (!action || action === "status") {
-        io.stdout(JSON.stringify(proxyStatus(config), null, 2));
+        io.stdout(JSON.stringify(proxyStatus(config, (await readState(paths)).proxy_error), null, 2));
         return;
       }
       const { proxy: old, ...base } = config;
@@ -770,7 +771,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
       } else if (action !== "disable") {
         throw new Error("Use quotanerf proxy enable | disable | status");
       }
-      const { proxy: cursor, ...state } = await readState(paths);
+      const { proxy: cursor, proxy_error: _error, ...state } = await readState(paths);
       if (cursor || old) await writeState(paths, state);
       await writeConfig(paths, next);
       io.stdout(JSON.stringify(proxyStatus(next), null, 2));

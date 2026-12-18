@@ -348,8 +348,8 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.
 }
 
 var errNoCredentialsRoute = errors.New("CLIProxyAPI v8 credentials route unavailable")
-var errQueueSettings = errors.New("Enable CLIProxyAPI usage statistics and set queue retention to at least 900 seconds")
-var errProxy = errors.New("CLIProxyAPI collection failed. Check management access and queue settings")
+var errQueueSettings = errors.New("Enable CLIProxyAPI usage statistics and set queue retention to at least 900 seconds.")
+var errProxy = errors.New("CLIProxyAPI collection failed. Check management access and queue settings.")
 
 func (s *State) collectProxy(c Config, statePath string) error {
 	p := c.Proxy
@@ -447,7 +447,7 @@ func (s *State) collectProxy(c Config, statePath string) error {
 	started := time.Now().UnixMilli()
 	var rows []json.RawMessage
 	if get(queue+"?count=10000", &rows) != nil || rows == nil || len(rows) >= 10000 {
-		return nil
+		return errors.New("CLIProxyAPI queue response incomplete. Starting a new baseline.")
 	}
 	// Bound the gap from the previous request's start through this response.
 	s.Proxy = settleProxy(c, prev, files, rows, time.Now().UnixMilli())

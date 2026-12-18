@@ -118,6 +118,7 @@ export interface ProxyCursor extends Schema.Schema.Type<typeof ProxyCursor> {}
 
 export const CliState = Schema.Struct({
   proxy: Schema.optionalKey(ProxyCursor),
+  proxy_error: Schema.optionalKey(Schema.String),
   claude_probe: Schema.optionalKey(Schema.Struct({ checked_ms: Schema.Finite, outcome: Schema.String })),
   last_quota_ms: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
   version: Schema.Literal(1),

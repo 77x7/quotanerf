@@ -242,9 +242,11 @@ func collectUsage(conf, data string, paths Paths, c Config) error {
 		s.PendingAnchors = slices.DeleteFunc(s.PendingAnchors, func(q Quota) bool { return q.Provider != "antigravity" })
 	}
 	s.settle(c, turns, quotas)
+	s.ProxyError = ""
 	if c.Proxy != nil {
 		if err := s.collectProxy(c, statePath); err != nil {
-			return err
+			s.ProxyError = err.Error()
+			fmt.Fprintln(os.Stderr, "QuotaNerf:", err)
 		}
 	}
 	if err := s.save(statePath); err != nil {
