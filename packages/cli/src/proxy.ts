@@ -282,9 +282,10 @@ const UsageSettings = Schema.fromJsonString(Schema.Struct({
   "usage-statistics-enabled": Schema.Literal(true),
   "redis-usage-queue-retention-seconds": Schema.Int.check(Schema.isGreaterThanOrEqualTo(900)),
 }));
+const lockLost = new Error("Sync lock lost. Skipped the CLIProxyAPI queue read.");
 const settingsError = new Error("Enable CLIProxyAPI usage statistics and set queue retention to at least 900 seconds.");
 
-export async function pollProxy(config: CliConfig, previous: ProxyCursor | undefined, dry: boolean, beforePop: () => Promise<void>) {
+export async function pollProxy(config: CliConfig, previous: ProxyCursor | undefined, dry: boolean, beforePop: () => Promise<void | boolean>) {
   const proxy = config.proxy;
   if (!proxy) return;
   try {
@@ -322,7 +323,7 @@ export async function pollProxy(config: CliConfig, previous: ProxyCursor | undef
     if (Option.isNone(settings)) throw settingsError;
     const retention_seconds = Math.min(proxy.retention_seconds, settings.value["redis-usage-queue-retention-seconds"]);
     const current = { ...config, plan_tiers, proxy: { ...proxy, retention_seconds } };
-    await beforePop();
+    if (await beforePop() === false) throw lockLost;
     const started = Date.now();
     try {
       const queue = legacy ? "/usage-queue" : "/observability/usage/queue";
@@ -337,7 +338,7 @@ export async function pollProxy(config: CliConfig, previous: ProxyCursor | undef
     }
     return { accounts: files.length, cursor: undefined };
   } catch (error) {
-    if (error === settingsError) throw error;
+    if (error === settingsError || error === lockLost) throw error;
     throw new Error("CLIProxyAPI collection failed. Check management access and queue settings.");
   }
 }

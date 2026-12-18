@@ -1,4 +1,4 @@
-import { withSyncLock } from "./sync-lock.ts";
+import { withSyncLock, type SyncLock } from "./sync-lock.ts";
 import { generateKeyPairSync } from "node:crypto";
 import { spawn } from "node:child_process";
 import { readFile, rm, stat } from "node:fs/promises";
@@ -48,7 +48,7 @@ import {
 } from "./scanner.ts";
 import { configureAgyStatus } from "./parsers/antigravity.ts";
 import { installPiExtension, removePiExtension } from "./parsers/omp.ts";
-import { installScheduledRunner, resolveSchedulerInvocation, uninstallScheduledRunner } from "./scheduler.ts";
+import { refreshScheduledRunner, installScheduledRunner, resolveSchedulerInvocation, uninstallScheduledRunner } from "./scheduler.ts";
 
 export interface CliIo {
   readonly stdout: (line: string) => void;
@@ -256,10 +256,11 @@ async function runInitCommand(
 async function runSyncCommand(
   paths: CliPaths,
   io: CliIo,
-  options: { readonly dryRun: boolean; readonly pollAgy: boolean; readonly pollOmp: boolean; readonly json: boolean },
+  options: { readonly lock: SyncLock | undefined; readonly dryRun: boolean; readonly pollAgy: boolean; readonly pollOmp: boolean; readonly json: boolean },
 ): Promise<void> {
   const scan = await scanLocalProviders({
     paths,
+    lock: options.lock,
     dryRun: options.dryRun,
     pollAgy: options.pollAgy,
     pollOmp: options.pollOmp,
@@ -321,7 +322,7 @@ async function runSyncCommand(
         const delivered = new Set(
           pendingEntries.slice(startIndex, startIndex + count).map((e) => e.key),
         );
-        await acknowledgePendingUploads(paths, delivered);
+        await acknowledgePendingUploads(paths, delivered, options.lock);
       },
     }),
   );
@@ -728,7 +729,8 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     },
     run: async (ctx) => {
       const dryRun = ctx.values["dry-run"] === true;
-      const sync = () => runSyncCommand(paths, io, {
+      const sync = (lock?: SyncLock) => runSyncCommand(paths, io, {
+        lock,
         dryRun,
         // Real scheduled syncs automatically collect Antigravity usage snapshots; dry-run stays non-polling.
         pollAgy: !dryRun && ctx.values["no-poll-agy"] !== true,
@@ -773,11 +775,12 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
         io.stdout(JSON.stringify(proxyStatus(await readConfig(paths), (await readState(paths)).proxy_error), null, 2));
         return;
       }
-      const changed = await withSyncLock(paths, async () => {
+      const changed = await withSyncLock(paths, async lock => {
         const config = await readConfig(paths);
         const { proxy: old, ...base } = config;
         let next: CliConfig = base;
         if (action === "enable") {
+          if (!lock) throw new Error("Proxy mode requires the native runner for this platform. Reinstall QuotaNerf.");
           const file = ctx.values["key-file"];
           const retention = Number(ctx.values["retention-seconds"] ?? 3600);
           try {
@@ -785,19 +788,25 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
             const url = proxyUrl(ctx.values.url ?? "http://127.0.0.1:8317/v8/management", retention);
             const key_file = path.resolve(file);
             await checkProxyKeyFile(key_file);
-            next = { ...base, proxy: { url, key_file, retention_seconds: retention, enabled_at: Date.now() } };
+            next = { ...base, proxy: { url, key_file, lock_protocol: 1, retention_seconds: retention, enabled_at: Date.now() } };
           } catch {
             throw new Error("Specify --key-file, an HTTPS or loopback management URL and retention of 900–3600 seconds.");
           }
+          if (!lock.held()) throw new Error("Sync lock lost. Retry proxy enable.");
+          await refreshScheduledRunner(paths, resolveSchedulerInvocation(paths, { source: lock.source }));
         } else if (action !== "disable") {
           throw new Error("Use quotanerf proxy enable | disable | status");
         }
         const { proxy: cursor, proxy_error: _error, ...state } = await readState(paths);
+        if (lock && !lock.held()) throw new Error("Sync lock lost. Retry the command.");
         if (cursor || old) await writeState(paths, next.proxy ? state : resumeLocal(paths, state));
         await writeConfig(paths, next);
         io.stdout(JSON.stringify(proxyStatus(next), null, 2));
       });
-      if (!changed) io.stderr("Sync in progress. Proxy settings unchanged. Retry the command.");
+      if (!changed) {
+        process.exitCode = 1;
+        io.stderr("Sync in progress. Proxy settings unchanged. Retry the command.");
+      }
     },
   });
 

@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import type { SyncLock } from "./sync-lock.ts";
+import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Option, Schema } from "effect";
@@ -31,6 +32,7 @@ export const CliConfig = Schema.Struct({
     key_file: Schema.NonEmptyString,
     retention_seconds: Schema.Int,
     claude_plans: Schema.optionalKey(Schema.Record(Schema.String, PlanTier)),
+    lock_protocol: Schema.optionalKey(Schema.Int),
     enabled_at: Schema.optionalKey(Schema.Int),
   })),
   auto_updates: Schema.optionalKey(Schema.Boolean),
@@ -201,18 +203,27 @@ export async function clearSigningKey(paths: CliPaths): Promise<void> {
 }
 
 export async function readState(paths: CliPaths): Promise<CliState> {
-  assertPathNotCredential(paths.stateFile);
-  try {
-    const raw = await readFile(paths.stateFile, "utf8");
-    const parsed = Schema.decodeUnknownOption(StateJsonCodec)(raw);
-    if (Option.isSome(parsed)) return parsed.value;
-    return createEmptyState();
-  } catch {
-    return createEmptyState();
-  }
+  return (await loadState(paths)).state;
 }
 
-export async function writeState(paths: CliPaths, state: CliState): Promise<void> {
+function stateHash(raw: string) {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+export async function loadState(paths: CliPaths) {
+  assertPathNotCredential(paths.stateFile);
+  const raw = await readFile(paths.stateFile, "utf8").catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  const parsed = Schema.decodeUnknownOption(StateJsonCodec)(raw);
+  return {
+    state: Option.isSome(parsed) ? parsed.value : createEmptyState(),
+    hash: raw === undefined ? null : stateHash(raw),
+  };
+}
+
+export async function writeState(paths: CliPaths, state: CliState, lock?: SyncLock, expected?: string | null): Promise<string> {
   assertPathNotCredential(paths.stateFile);
   await mkdir(path.dirname(paths.stateFile), { recursive: true });
   const emittedKeys = new Set<string>(state.emitted_burst_keys.slice(-2_000));
@@ -227,7 +238,12 @@ export async function writeState(paths: CliPaths, state: CliState): Promise<void
     pending_turns: state.pending_turns,
     pending_uploads: state.pending_uploads,
   };
-  await writeFile(paths.stateFile, JSON.stringify(persisted, null, 2) + "\n", "utf8");
+  const raw = JSON.stringify(persisted, null, 2) + "\n";
+  if (lock && !lock.held() && (await loadState(paths)).hash !== expected) {
+    throw new Error("Sync lock lost and state.json changed. Aborting without overwriting state.");
+  }
+  await writeFile(paths.stateFile, raw, "utf8");
+  return stateHash(raw);
 }
 
 export function getConfiguredPlanTier(config: CliConfig, provider: ProviderType): PlanTier | undefined {

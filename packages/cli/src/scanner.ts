@@ -1,3 +1,4 @@
+import type { SyncLock } from "./sync-lock.ts";
 import { pollProxy } from "./proxy.ts";
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
@@ -20,6 +21,7 @@ import {
 import { buildSettledBurstsWithCarryover, type BuiltBurstEntry } from "./burst-builder.ts";
 import {
   getConfiguredPlanTier,
+  loadState,
   readConfig,
   readState,
   writeState,
@@ -313,6 +315,7 @@ export interface FullLocalScanResult {
 }
 
 export interface ScanLocalOptions {
+  readonly lock?: SyncLock | undefined;
   readonly paths: CliPaths;
   readonly providers?: ReadonlyArray<Provider> | undefined;
   readonly dryRun?: boolean;
@@ -328,7 +331,8 @@ function ompSeenStore(state: CliState, dryRun: boolean): OmpSeenStore {
 }
 
 export async function scanLocalProviders(options: ScanLocalOptions): Promise<FullLocalScanResult> {
-  const [config, state] = await Promise.all([readConfig(options.paths), readState(options.paths)]);
+  const [config, loaded] = await Promise.all([readConfig(options.paths), loadState(options.paths)]);
+  const { state } = loaded;
   const isDryRun = options.dryRun === true;
 
   const cursors = new Map<string, FileCursor>();
@@ -437,25 +441,42 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
   };
 
   const result = { config, state: nextState, scans, bursts: newlyBuilt };
-  const collected = local.length === targetProviders.length ? result : await withProxy(options, state, result);
-  if (!isDryRun) await writeState(options.paths, collected.state);
+  const collected = local.length === targetProviders.length ? result :
+    await withProxy(options, state, result, async () => {
+      // Invalidate the old cursor before draining. Compare against our own checkpoint on lock loss.
+      const { proxy: previous, ...rest } = nextState;
+      if (previous) loaded.hash = await writeState(options.paths, rest, options.lock, loaded.hash);
+    });
+  if (!isDryRun) await writeState(options.paths, collected.state, options.lock, loaded.hash);
   return collected;
 }
 
-async function withProxy(options: ScanLocalOptions, state: CliState, local: FullLocalScanResult): Promise<FullLocalScanResult> {
+async function withProxy(options: ScanLocalOptions, state: CliState, local: FullLocalScanResult, checkpoint: () => Promise<void>): Promise<FullLocalScanResult> {
   const dry = options.dryRun === true;
+  const lock = options.lock;
+  if (!dry && !lock) {
+    return { ...local, state: { ...local.state, proxy_error: "CLIProxyAPI skipped. Native runner unavailable on this platform." } };
+  }
+  if (local.config.proxy && ![undefined, 1].includes(local.config.proxy.lock_protocol)) {
+    return { ...local, state: { ...local.state, proxy_error: "Unsupported proxy lock protocol. Update QuotaNerf." } };
+  }
   let proxy;
   try {
     proxy = await pollProxy(local.config, state.proxy, dry, async () => {
-      // A failed pop must invalidate the previous interval even if the process exits.
-      const { proxy: previous, ...rest } = local.state;
-      if (previous) await writeState(options.paths, rest);
+      if (!lock?.held()) return false;
+      await checkpoint();
+      return lock.held();
     });
   } catch (error) {
     if (dry || !(error instanceof Error)) throw error;
     return { ...local, state: { ...local.state, proxy_error: error.message } };
   }
   if (!proxy) return local;
+  return mergeProxy(options, local, proxy);
+}
+
+function mergeProxy(options: ScanLocalOptions, local: FullLocalScanResult, proxy: NonNullable<Awaited<ReturnType<typeof pollProxy>>>): FullLocalScanResult {
+  const dry = options.dryRun === true;
   const targets = options.providers ?? PROVIDERS;
   const scans = [...local.scans];
   const lastQuota = { ...local.state.last_quota_ms };
@@ -486,11 +507,12 @@ async function withProxy(options: ScanLocalOptions, state: CliState, local: Full
 export async function acknowledgePendingUploads(
   paths: CliPaths,
   deliveredKeys: ReadonlySet<string>,
+  lock?: SyncLock,
 ): Promise<void> {
   if (deliveredKeys.size === 0) return;
-  const current = await readState(paths);
+  const { state: current, hash } = await loadState(paths);
   const remaining = current.pending_uploads.filter((entry) => !deliveredKeys.has(entry.key));
-  await writeState(paths, { ...current, pending_uploads: remaining });
+  await writeState(paths, { ...current, pending_uploads: remaining }, lock, hash);
 }
 
 export interface LocalProviderStatRow {

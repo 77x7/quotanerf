@@ -65,7 +65,11 @@ keep the management key in a dedicated private file readable by the scheduler. t
 
 each `proxy enable` records a new `proxy.enabled_at`. sync ignores earlier requests and uses the first quota observation at or after that time as the baseline. sync again after usage to measure a change. dry runs check metadata and show the last sync's proxy reports without consuming the queue or uploading.
 
-manual and scheduled syncs on the same install share a lock. an overlapping sync skips that run. if a proxy switch reports that a sync is in progress, retry the switch when it finishes. `proxy disable` starts local codex and claude collection from that point and keeps queued reports.
+keep the data directory on a local filesystem. file locks (`flock`) can be advisory or unreliable on NFS, SMB and FUSE mounts. manual and scheduled syncs share a lock. an overlapping sync skips that run. the CLI treats a lock helper that does not respond within 10 seconds as busy. a busy proxy switch exits with an error. retry when the sync finishes.
+
+proxy mode needs a native runner. enabling it refreshes the scheduled runner even with updates off. runners that encounter an unsupported lock protocol skip the proxy. if the helper is missing, sync continues with the active local sources and skips the proxy. you can still disable proxy mode. if the helper exits before the queue read, sync skips that read. after a read, sync checks for changes to the state file before saving if the lock was lost.
+
+`proxy disable` starts local codex and claude collection from that point and keeps queued reports.
 
 if management access fails, sync keeps the proxy cursor and continues local antigravity collection and delivery of queued reports. check `proxy status` for the last error. an unreadable or full queue response requires a fresh baseline.
 

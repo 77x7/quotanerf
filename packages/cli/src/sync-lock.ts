@@ -1,33 +1,80 @@
-import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { execFile, spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
 import type { CliPaths } from "./paths.ts";
 import { resolveSchedulerInvocation } from "./scheduler.ts";
 
-// Use the runner shipped alongside this CLI, independent of scheduler installation.
-// Source checkouts run the same helper directly from the Go module.
-export async function withSyncLock(paths: CliPaths, work: () => Promise<void>): Promise<boolean> {
-  const args = ["--sync-lock", paths.dataDir];
+export interface SyncLock {
+  readonly source: string;
+  readonly held: () => boolean;
+}
+
+type Work = (lock: SyncLock | undefined) => Promise<void>;
+
+function unavailable(error: Error) {
+  return "code" in error && ["ENOENT", "EACCES", "ENOEXEC"].includes(String(error.code));
+}
+
+// A missing executable allows local-only work. A busy or stalled lock allows no work.
+export async function withSyncLock(paths: CliPaths, work: Work): Promise<boolean> {
   const bundle = resolveSchedulerInvocation(paths).bundle;
-  if (!bundle) throw new Error("Missing sync runner");
-  const child = import.meta.url.endsWith(".ts")
-    ? spawn("go", ["run", ".", ...args], { cwd: new URL("../runner/", import.meta.url) })
-    : spawn(bundle.source, args, { windowsHide: true });
-  const closed = once(child, "close");
-  child.stderr.pipe(process.stderr, { end: false });
-  let acquired = false;
-  try {
-    const reply = await Promise.race([
-      once(child.stdout, "data").then(([data]) => String(data)),
-      closed.then(() => ""),
-    ]);
-    // One byte so a short pipe read cannot split the acknowledgement.
-    if (reply !== "0" && reply !== "1") throw new Error("Could not acquire sync lock");
-    acquired = reply === "1";
-    if (acquired) await work();
-  } finally {
-    child.stdin.end();
-    await closed;
+  if (!bundle) {
+    await work(undefined);
+    return true;
   }
-  if (child.exitCode !== 0) throw new Error("Sync lock helper failed");
-  return acquired;
+  if (!import.meta.url.endsWith(".ts")) return acquire(bundle.source, paths, work);
+
+  // Spawn the actual lock owner, not a go run parent that can outlive its child.
+  const dir = await mkdtemp(path.join(tmpdir(), "quotanerf-runner-"));
+  try {
+    const source = path.join(dir, path.basename(bundle.source));
+    try {
+      await promisify(execFile)("go", ["build", "-o", source, "."], { cwd: new URL("../runner/", import.meta.url) });
+    } catch (error) {
+      if (!(error instanceof Error) || !unavailable(error)) throw error;
+      await work(undefined);
+      return true;
+    }
+    return await acquire(source, paths, work);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function acquire(source: string, paths: CliPaths, work: Work): Promise<boolean> {
+  const child = spawn(source, ["--sync-lock", paths.dataDir], { windowsHide: true });
+  const held = () => child.exitCode === null && child.signalCode === null;
+  const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+  child.stderr.pipe(process.stderr, { end: false });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const reply = await new Promise<string>((resolve, reject) => {
+      timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        resolve("0");
+      }, 10000);
+      child.once("error", error => {
+        if (unavailable(error)) resolve("missing");
+        else reject(error);
+      });
+      child.stdout.once("data", data => resolve(String(data)));
+      child.once("close", () => reject(new Error("Could not acquire sync lock")));
+    });
+    clearTimeout(timer);
+    if (reply === "0") return false;
+    if (reply !== "1" && reply !== "missing") throw new Error("Invalid sync lock response");
+    await work(reply === "1" ? { source, held } : undefined);
+    return true;
+  } finally {
+    clearTimeout(timer);
+    child.stdin.end();
+    if (child.killed) {
+      // A blocked filesystem syscall may delay process exit even after SIGKILL.
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+    } else await closed;
+  }
 }
