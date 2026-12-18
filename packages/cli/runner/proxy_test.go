@@ -15,7 +15,10 @@ import (
 )
 
 type proxyFixture struct {
-	Plans []struct {
+	InvalidLatest, Later proxyAccount
+	LaterRow, LocalQuota json.RawMessage
+	Rejections           []json.RawMessage
+	Plans                []struct {
 		Organization string `json:"organization_type"`
 		Rate         string `json:"rate_limit_tier"`
 		Expected     string
@@ -324,5 +327,83 @@ func TestProxySettings(t *testing.T) {
 		if err != want {
 			t.Fatalf("got %v want %v", err, want)
 		}
+	}
+}
+
+func TestProxyInvalidLatest(t *testing.T) {
+	c, f := loadProxyFixture(t)
+	const start = 1893456000000
+	prior := settleProxy(c, nil, f.After, nil, start+900000)
+	skipped := settleProxy(c, prior, []proxyAccount{f.InvalidLatest}, []json.RawMessage{f.LaterRow}, start+1200000)
+	next := settleProxy(c, skipped, []proxyAccount{f.Later}, nil, start+1800000)
+	if len(next.Preview) != 1 || next.Preview[0].Payload.DeltaPct != 6 {
+		t.Fatalf("wrong movement after invalid reading: %+v", next.Preview)
+	}
+}
+
+func TestProxyRejectedCarryover(t *testing.T) {
+	c, f := loadProxyFixture(t)
+	const start = 1893456000000
+	for _, row := range f.Rejections {
+		early := settleProxy(c, nil, f.After, []json.RawMessage{row}, start+1000000)
+		same := settleProxy(c, early, f.After, nil, start+1100000)
+		next := settleProxy(c, same, []proxyAccount{f.Later}, []json.RawMessage{f.LaterRow}, start+1800000)
+		if len(next.Preview) != 0 {
+			t.Errorf("reported incomplete interval for %s", row)
+		}
+	}
+}
+
+func TestProxyLocalCutoff(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	_, f := loadProxyFixture(t)
+	p := emptyTestPaths(t.TempDir())
+	p.PiQuotaFile = filepath.Join(filepath.Dir(p.ClaudeQuotaFile), "quota-pi.jsonl")
+	for _, file := range []string{p.ClaudeQuotaFile, p.PiQuotaFile, p.AntigravityQuotaFile} {
+		mustWriteFile(t, file, string(f.LocalQuota)+"\n")
+	}
+	var s State
+	if err := json.Unmarshal([]byte(`{"local_since_ms":1893456000000}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	_, quotas, _, err := scanSources(p, &s, false)
+	if err != nil || len(quotas) != 1 || quotas[0].Provider != "antigravity" {
+		t.Fatalf("cutoff: %v %v", quotas, err)
+	}
+}
+
+func TestProxyAccessFailure(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	dir := t.TempDir()
+	c, f := loadProxyFixture(t)
+	p := emptyTestPaths(dir)
+	mustWriteFile(t, p.AntigravityQuotaFile, string(f.LocalQuota)+"\n")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v8/management/credentials":
+			w.WriteHeader(404)
+		case "/v0/management/auth-files":
+			w.WriteHeader(401)
+		case "/api/v1/ingest":
+			fmt.Fprint(w, `{"accepted":1,"excluded":0,"diagnostics":0,"outcomes":[{"index":0,"status":"accepted"}]}`)
+		default:
+			t.Error("unexpected request", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	c.SharingEnabled, c.ApiBaseUrl, c.Proxy.URL = true, server.URL, server.URL
+	c.Proxy.KeyFile = filepath.Join(dir, "management")
+	mustWriteFile(t, c.Proxy.KeyFile, "example-management")
+	mustWriteFile(t, filepath.Join(dir, "reporter.key"), "302e020100300506032b6570042204200101010101010101010101010101010101010101010101010101010101010101")
+	first := settleProxy(c, nil, f.Before, nil, 1)
+	path := filepath.Join(dir, "state.json")
+	if err := saveJSON(path, State{Version: 1, Proxy: first, PendingUploads: settleProxy(c, first, f.After, f.Rows, 2).Preview[:1]}); err != nil {
+		t.Fatal(err)
+	}
+	collectionErr := collectUsage(dir, dir, p, c)
+	var saved State
+	if err := readJSON(path, &saved); err != nil || len(saved.PendingUploads) != 0 || len(saved.Cursors) != 1 || saved.Proxy == nil || saved.Proxy.Checked != 1 {
+		t.Fatalf("checkpoint or delivery failed: %v %v pending=%d cursors=%d", err, collectionErr, len(saved.PendingUploads), len(saved.Cursors))
 	}
 }

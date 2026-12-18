@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { scanLocalProviders } from "../src/scanner.ts";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -5,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it } from "@effect/vitest";
 import { runCli } from "../src/commands.ts";
-import { createDefaultConfig, readConfig, readState, writeConfig, type CliConfig } from "../src/config.ts";
+import { createDefaultConfig, createEmptyState, writeState, writeSigningKey, readConfig, readState, writeConfig, type CliConfig } from "../src/config.ts";
 import { resolveCliPaths } from "../src/paths.ts";
 import { checkProxyKeyFile, pollProxy, proxyUrl, settleProxy } from "../src/proxy.ts";
 import fixture from "./proxy.json" with { type: "json" };
@@ -212,6 +215,116 @@ it("rejects unsafe settings and redirects before popping and keeps aliases priva
     const cursor = settleProxy(config, first, fixture.after, rows, start + 900000);
     expect(cursor.preview[0]?.payload.model).toBe("unknown");
     expect(JSON.stringify(cursor)).not.toContain("private-account-id");
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("keeps the baseline and later turns on invalid latest readings", () => {
+  const prior = settleProxy(config, first, fixture.after, fixture.rows, start + 900000);
+  const skipped = settleProxy(config, prior, [fixture.invalidLatest], [fixture.laterRow], start + 1200000);
+  const next = settleProxy(config, skipped, [fixture.later], [], start + 1800000);
+  expect(next.preview.map(e => e.payload.delta_pct)).toEqual([6]);
+});
+
+it("remembers rejected rows through the next settlement", () => {
+  for (const row of fixture.rejections) {
+    const early = settleProxy(config, undefined, fixture.after, [row], start + 1000000);
+    const same = settleProxy(config, early, fixture.after, [], start + 1100000);
+    expect(settleProxy(config, same, [fixture.later], [fixture.laterRow], start + 1800000).preview).toEqual([]);
+  }
+});
+
+const quiet = { isTty: false, stdout: () => {}, stderr: () => {}, readStdin: async () => "" };
+
+it("disable excludes proxy-era local quotas", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "cutover-"));
+  const paths = resolveCliPaths({ homeDir: dir, configDir: dir, dataDir: dir });
+  try {
+    await writeConfig(paths, config);
+    await runCli(["proxy", "disable"], { paths, io: quiet });
+    for (const file of [paths.claudeQuotaFile, paths.piQuotaFile]) {
+      await writeFile(file, JSON.stringify(fixture.localQuota) + "\n");
+    }
+    const scan = await scanLocalProviders({ paths, providers: ["codex", "claude"] });
+    expect(scan.scans.flatMap(s => s.quotas)).toEqual([]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("checkpoints and delivers despite proxy 401", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "access-"));
+  const paths = resolveCliPaths({ homeDir: dir, configDir: dir, dataDir: dir });
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url ?? "");
+    if (req.url === "/api/v1/ingest") return res.end(JSON.stringify({
+      accepted: 1, diagnostics: 0, excluded: 0, outcomes: [{ index: 0, status: "accepted" }],
+    }));
+    res.writeHead(req.url?.endsWith("/credentials") ? 404 : 401).end();
+  });
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!(address instanceof Object)) throw new Error("No listener");
+    const url = "http://127.0.0.1:" + address.port;
+    const key_file = path.join(dir, "management");
+    await writeFile(key_file, "example-management");
+    await writeConfig(paths, { ...config, sharing_enabled: true, api_base_url: url, proxy: { url, key_file, retention_seconds: 900 } });
+    await writeSigningKey(paths, "302e020100300506032b657004220420" + "01".repeat(32));
+    const pending_uploads = settleProxy(config, first, fixture.after, fixture.rows, start + 900000).preview.slice(0, 1);
+    await writeState(paths, { ...createEmptyState(), proxy: first, pending_uploads });
+    await writeFile(paths.antigravityQuotaFile, JSON.stringify(fixture.localQuota) + "\n");
+    const output: string[] = [];
+    const io = { ...quiet, stdout: (s: string) => output.push(s) };
+    await runCli(["sync", "--no-poll-agy"], { paths, io });
+    await runCli(["proxy", "status"], { paths, io });
+    expect(requests).toEqual(["/v8/management/credentials", "/v0/management/auth-files", "/api/v1/ingest"]);
+    expect(await readState(paths)).toMatchObject({ proxy: first, pending_uploads: [], cursors: [{ path: paths.antigravityQuotaFile }] });
+    expect(output.at(-1)).toContain("CLIProxyAPI collection failed");
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform === "win32")("manual sync excludes the runner and source switches during a pop", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "overlap-"));
+  const paths = resolveCliPaths({ homeDir: dir, configDir: dir, dataDir: dir });
+  let pops = 0;
+  const server = createServer((req, res) => {
+    if (req.url?.endsWith("/credentials")) return res.end(JSON.stringify({ files: fixture.before }));
+    if (req.url?.endsWith("/usage")) return res.end(JSON.stringify(fixture.usage));
+    if (++pops > 1) return res.end("[]");
+    void overlap().then(() => res.end("[]"), error => res.destroy(error));
+  });
+  let failure: Error | undefined;
+  async function overlap() {
+    try {
+      await promisify(execFile)("go", ["run", ".", "--collect", dir, dir], {
+        cwd: new URL("../runner/", import.meta.url), env: { ...process.env, AGY_HOME: dir },
+      });
+      await runCli(["sync", "--no-poll-agy"], { paths, io: quiet });
+      await runCli(["proxy", "disable"], { paths, io: quiet });
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error("Overlap failed");
+    }
+  }
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!(address instanceof Object)) throw new Error("No listener");
+    const url = "http://127.0.0.1:" + address.port;
+    const key_file = path.join(dir, "management");
+    await writeFile(key_file, "example-management");
+    await writeConfig(paths, { ...config, proxy: { url, key_file, retention_seconds: 900 } });
+    await runCli(["sync", "--no-poll-agy"], { paths, io: quiet });
+    expect(failure).toBeUndefined();
+    expect(pops).toBe(1);
+    expect((await readConfig(paths)).proxy).toBeDefined();
+    expect((await readState(paths)).proxy).toBeDefined();
   } finally {
     server.close();
     await rm(dir, { recursive: true, force: true });
