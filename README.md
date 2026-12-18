@@ -65,6 +65,10 @@ keep the management key in a dedicated private file readable by the scheduler. t
 
 each `proxy enable` records a new `proxy.enabled_at`. sync ignores earlier requests and uses the first quota observation at or after that time as the baseline. sync again after usage to measure a change. dry runs check metadata and show the last sync's proxy reports without consuming the queue or uploading.
 
+manual and scheduled syncs on the same install share a lock. an overlapping sync skips that run. if a proxy switch reports that a sync is in progress, retry the switch when it finishes. `proxy disable` starts local codex and claude collection from that point and keeps queued reports.
+
+if management access fails, sync keeps the proxy cursor and continues local antigravity collection and delivery of queued reports. check `proxy status` for the last error. an unreadable or full queue response requires a fresh baseline.
+
 quotanerf detects codex and claude pro, max 5x and max 20x plans per account. for a single enabled claude account without plan metadata, it uses `plan_tiers.claude`. team seats require an explicit `claude_team_standard` or `claude_team_premium` setting. for multiple accounts, set `proxy.claude_plans` in the local config to a map from the sha256 hex digest of `claude:<auth_index>` to the corresponding tier. accounts with ambiguous plans are skipped.
 
 the same report fields leave the machine when sharing is enabled. the proxy url, management key, account identifiers and raw responses stay local. all accounts use the install's existing id and signing key.
