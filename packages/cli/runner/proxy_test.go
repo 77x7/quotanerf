@@ -425,3 +425,29 @@ func TestRejectedBeforeBaseline(t *testing.T) {
 		}
 	}
 }
+
+func TestUnknownLockProtocol(t *testing.T) {
+	c, f := loadProxyFixture(t)
+	dir := t.TempDir()
+	c.Proxy.KeyFile = filepath.Join(dir, "management")
+	mustWriteFile(t, c.Proxy.KeyFile, "synthetic-key")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v8/management/credentials":
+			json.NewEncoder(w).Encode(map[string][]proxyAccount{"files": f.Before})
+		case "/v8/management/config/observability/usage":
+			w.Write(f.Usage)
+		default:
+			t.Error("drained queue with unknown protocol")
+			w.Write([]byte("[]"))
+		}
+	}))
+	defer server.Close()
+	c.Proxy.URL = server.URL
+	if err := json.Unmarshal([]byte(`{"lock_protocol":2}`), c.Proxy); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&State{LastQuotaMs: map[string]int64{}}).collectProxy(c, filepath.Join(dir, "state.json")); err == nil {
+		t.Fatal("unknown protocol accepted")
+	}
+}

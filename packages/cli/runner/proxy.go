@@ -353,6 +353,9 @@ var errProxy = errors.New("CLIProxyAPI collection failed. Check management acces
 
 func (s *State) collectProxy(c Config, statePath string) error {
 	p := c.Proxy
+	if p.LockProtocol != 0 && p.LockProtocol != 1 {
+		return errors.New("Unsupported proxy lock protocol. Update the native runner.")
+	}
 	base, err := url.Parse(p.URL)
 	if err != nil || base.Hostname() == "" || base.User != nil || strings.ContainsAny(p.URL, "?#@\\") {
 		return errProxy

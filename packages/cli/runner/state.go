@@ -92,11 +92,12 @@ type Entry struct {
 }
 
 type proxyConfig struct {
-	ClaudePlans map[string]string `json:"claude_plans,omitempty"`
-	EnabledAt   int64             `json:"enabled_at"`
-	URL         string            `json:"url"`
-	KeyFile     string            `json:"key_file"`
-	Retention   int64             `json:"retention_seconds"`
+	LockProtocol int               `json:"lock_protocol,omitempty"`
+	ClaudePlans  map[string]string `json:"claude_plans,omitempty"`
+	EnabledAt    int64             `json:"enabled_at"`
+	URL          string            `json:"url"`
+	KeyFile      string            `json:"key_file"`
+	Retention    int64             `json:"retention_seconds"`
 }
 
 type proxyCursor struct {
