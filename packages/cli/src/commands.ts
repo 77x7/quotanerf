@@ -19,6 +19,7 @@ import {
 } from "./client.ts";
 import {
   type CliConfig,
+  type CliState,
   clearSigningKey,
   readConfig,
   readSigningKey,
@@ -630,6 +631,19 @@ async function runUninstallCommand(
   }
 }
 
+function resumeLocal(paths: CliPaths, state: CliState): CliState {
+  const { claude_probe: _probe, ...rest } = state;
+  const { codex: _codex, claude: _claude, ...last_quota_ms } = state.last_quota_ms ?? {};
+  return {
+    ...rest, local_since_ms: Date.now(), last_quota_ms,
+    cursors: state.cursors.filter(c => c.path === paths.antigravityQuotaFile ||
+      ["transcript.jsonl", "transcript_full.jsonl"].includes(path.basename(c.path))),
+    claude_watermarks: [], omp_seen: [], omp_floor_ms: 0,
+    pending_anchors: state.pending_anchors.filter(q => q.provider === "antigravity"),
+    pending_turns: state.pending_turns.filter(t => t.provider === "antigravity"),
+  };
+}
+
 function proxyStatus(config: CliConfig, last_error?: string) {
   return config.proxy ? {
     enabled: true, last_error, local_scanning_skipped: ["codex", "claude"],
@@ -772,7 +786,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
         throw new Error("Use quotanerf proxy enable | disable | status");
       }
       const { proxy: cursor, proxy_error: _error, ...state } = await readState(paths);
-      if (cursor || old) await writeState(paths, state);
+      if (cursor || old) await writeState(paths, next.proxy ? state : resumeLocal(paths, state));
       await writeConfig(paths, next);
       io.stdout(JSON.stringify(proxyStatus(next), null, 2));
     },

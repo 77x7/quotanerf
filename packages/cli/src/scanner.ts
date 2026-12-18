@@ -343,7 +343,7 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
   const targetSet = new Set<Provider>(targetProviders);
 
   const local = targetProviders.filter(p => !config.proxy || p === "antigravity");
-  const scans: ProviderScanResult[] = await Promise.all(
+  const rawScans = await Promise.all(
     local.map((provider) =>
       scanSingleProvider({
         provider,
@@ -357,6 +357,14 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
       }),
     ),
   );
+
+  // Also cover rotated logs and files first discovered after proxy disable.
+  const cutoff = state.local_since_ms;
+  const scans = rawScans.map(scan => !cutoff || scan.provider === "antigravity" ? scan : {
+    ...scan,
+    turns: scan.turns.filter(t => t.timestamp_ms > cutoff),
+    quotas: scan.quotas.filter(q => q.timestamp_ms > cutoff),
+  });
 
   // Keep untouched providers' carryover anchors & turns intact when scanning a subset.
   const nextAnchors: Array<StoredQuotaAnchor> = state.pending_anchors.filter(

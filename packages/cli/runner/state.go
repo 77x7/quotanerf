@@ -110,6 +110,7 @@ type proxyCursor struct {
 }
 
 type State struct {
+	LocalSinceMs     int64            `json:"local_since_ms,omitempty"`
 	ProxyError       string           `json:"proxy_error,omitempty"`
 	Proxy            *proxyCursor     `json:"proxy,omitempty"`
 	ClaudeProbe      *claudeProbe     `json:"claude_probe,omitempty"`
